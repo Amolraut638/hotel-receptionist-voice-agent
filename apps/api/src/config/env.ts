@@ -8,6 +8,8 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   API_KEY: z.string().min(1, 'API_KEY environment variable is required'),
   REQUESTS_LOG_PATH: z.string().min(1).default('requests.jsonl'),
+  DATABASE_URL: z.string().min(1).optional(),
+  DIRECT_URL: z.string().min(1).optional(),
 });
 
 export interface AppConfig {
@@ -15,9 +17,11 @@ export interface AppConfig {
   nodeEnv: 'development' | 'test' | 'production';
   apiKey: string;
   requestsLogPath: string;
+  databaseUrl?: string;
+  directUrl?: string;
 }
 
-function loadDotEnvFiles(): void {
+export function loadDotEnvFiles(): void {
   const candidates = [
     path.resolve(process.cwd(), '.env'),
     path.resolve(__dirname, '../../../../.env'),
@@ -48,5 +52,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppConfig {
     nodeEnv: parsed.data.NODE_ENV,
     apiKey: parsed.data.API_KEY,
     requestsLogPath: parsed.data.REQUESTS_LOG_PATH,
+    ...(parsed.data.DATABASE_URL ? { databaseUrl: parsed.data.DATABASE_URL } : {}),
+    ...(parsed.data.DIRECT_URL ? { directUrl: parsed.data.DIRECT_URL } : {}),
   };
 }

@@ -1,0 +1,206 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum QuoteStatus {
+  ACTIVE
+  USED
+  EXPIRED
+}
+
+enum BookingStatus {
+  REQUESTED
+  CHANGE_REQUESTED
+  CANCELLATION_REQUESTED
+  CANCELLED
+  STAFF_REVIEW
+}
+
+enum HandoffPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum HandoffStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+}
+
+model Hotel {
+  id           String   @id @default(uuid()) @db.Uuid
+  slug         String   @unique
+  name         String
+  city         String
+  timezone     String   @default("Asia/Kolkata")
+  checkInTime  String
+  checkOutTime String
+  apiKeyHash   String   @unique
+  alertEmail   String?
+  taxEnabled   Boolean  @default(false)
+  taxLabel     String?
+  taxRateBps   Int?
+  taxInclusive Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  roomTypes      RoomType[]
+  dailyInventory RoomDailyInventory[]
+  guests         Guest[]
+  quotes         Quote[]
+  bookings       Booking[]
+  handoffs       Handoff[]
+}
+
+model RoomType {
+  id                String   @id @default(uuid()) @db.Uuid
+  hotelId           String   @db.Uuid
+  code              String
+  name              String
+  baseRatePaise     Int
+  floorRatePaise    Int
+  bargainStepPaise  Int
+  totalRooms        Int
+  maxGuests         Int
+  breakfastIncluded Boolean  @default(true)
+  maxGroupRooms     Int      @default(5)
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  hotel          Hotel                @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  dailyInventory RoomDailyInventory[]
+  quotes         Quote[]
+  bookings       Booking[]
+
+  @@unique([hotelId, code])
+  @@index([hotelId])
+}
+
+model RoomDailyInventory {
+  id             String   @id @default(uuid()) @db.Uuid
+  hotelId        String   @db.Uuid
+  roomTypeId     String   @db.Uuid
+  date           DateTime @db.Date
+  totalRooms     Int
+  bookedRooms    Int      @default(0)
+  ratePaise      Int
+  floorRatePaise Int
+  stepPaise      Int
+  isClosed       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  hotel    Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomType RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([roomTypeId, date])
+  @@index([hotelId, date])
+}
+
+model Guest {
+  id        String   @id @default(uuid()) @db.Uuid
+  hotelId   String   @db.Uuid
+  name      String
+  phone     String
+  email     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  hotel    Hotel     @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+  handoffs Handoff[]
+
+  @@unique([hotelId, phone])
+  @@index([hotelId])
+}
+
+model Quote {
+  id                  String      @id @default(uuid()) @db.Uuid
+  quoteCode           String      @unique
+  hotelId             String      @db.Uuid
+  roomTypeId          String      @db.Uuid
+  checkInDate         DateTime    @db.Date
+  nights              Int
+  guestsCount         Int
+  roomsCount          Int
+  quotedRatePaise     Int
+  totalBeforeTaxPaise Int
+  taxPaise            Int         @default(0)
+  totalAmountPaise    Int
+  bargainCount        Int         @default(0)
+  isFinalRate         Boolean     @default(false)
+  status              QuoteStatus @default(ACTIVE)
+  expiresAt           DateTime
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  hotel    Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomType RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+  booking  Booking?
+
+  @@index([hotelId, status])
+}
+
+model Booking {
+  id                  String        @id @default(uuid()) @db.Uuid
+  bookingRef          String        @unique
+  hotelId             String        @db.Uuid
+  guestId             String        @db.Uuid
+  quoteId             String?       @unique @db.Uuid
+  roomTypeId          String        @db.Uuid
+  checkInDate         DateTime      @db.Date
+  checkOutDate        DateTime      @db.Date
+  nights              Int
+  guestsCount         Int
+  roomsCount          Int
+  ratePerNightPaise   Int
+  totalBeforeTaxPaise Int
+  taxPaise            Int           @default(0)
+  totalAmountPaise    Int
+  status              BookingStatus @default(REQUESTED)
+  notes               String?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  hotel    Hotel     @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  guest    Guest     @relation(fields: [guestId], references: [id], onDelete: Restrict)
+  quote    Quote?    @relation(fields: [quoteId], references: [id], onDelete: SetNull)
+  roomType RoomType  @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
+  handoffs Handoff[]
+
+  @@index([hotelId, bookingRef])
+  @@index([hotelId, guestId])
+}
+
+model Handoff {
+  id          String          @id @default(uuid()) @db.Uuid
+  hotelId     String          @db.Uuid
+  guestId     String?         @db.Uuid
+  bookingId   String?         @db.Uuid
+  category    String
+  priority    HandoffPriority @default(NORMAL)
+  status      HandoffStatus   @default(OPEN)
+  details     String
+  callerName  String?
+  callerPhone String?
+  roomNumber  String?
+  metadata    Json?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  hotel   Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  guest   Guest?   @relation(fields: [guestId], references: [id], onDelete: SetNull)
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([hotelId, status, priority])
+}
