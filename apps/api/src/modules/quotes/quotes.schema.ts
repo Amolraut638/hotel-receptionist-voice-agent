@@ -1,30 +1,34 @@
 import { z } from 'zod';
 
-const positiveWholeNumber = z.union([
-  z.number().int().positive(),
-  z
-    .string()
-    .trim()
-    .regex(/^\d+$/)
-    .transform((val) => Number(val))
-    .refine((val) => Number.isSafeInteger(val) && val > 0),
-]);
+function parseWholeNumber(max: number) {
+  return z.union([
+    z.number().int().min(1).max(max),
+    z
+      .string()
+      .trim()
+      .regex(/^\d+$/)
+      .transform((val) => Number(val))
+      .refine((val) => Number.isSafeInteger(val) && val >= 1 && val <= max),
+  ]);
+}
 
 export const quoteSchema = z.object({
-  room: z
+  room: z.string().trim().min(1),
+  date: z
     .string()
-    .transform((val) => val.toLowerCase())
-    .pipe(z.enum(['deluxe', 'suite'])),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  nights: positiveWholeNumber,
-  guests: positiveWholeNumber,
-  rooms: positiveWholeNumber.default(1),
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/),
+  nights: parseWholeNumber(30),
+  guests: parseWholeNumber(200),
+  rooms: parseWholeNumber(100).default(1),
+  name: z.string().trim().min(1).max(120).optional(),
+  phone: z.string().trim().min(1).max(20).optional(),
 });
 
 export type QuoteInput = z.infer<typeof quoteSchema>;
 
 export const bargainSchema = z.object({
-  quote_id: z.string().min(1),
+  quote_id: z.string().trim().min(1).max(40),
 });
 
 export type BargainInput = z.infer<typeof bargainSchema>;

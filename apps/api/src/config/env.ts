@@ -6,18 +6,14 @@ import { z } from 'zod';
 const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  API_KEY: z.string().min(1, 'API_KEY environment variable is required'),
-  REQUESTS_LOG_PATH: z.string().min(1).default('requests.jsonl'),
-  DATABASE_URL: z.string().min(1).optional(),
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL environment variable is required'),
   DIRECT_URL: z.string().min(1).optional(),
 });
 
 export interface AppConfig {
   port: number;
   nodeEnv: 'development' | 'test' | 'production';
-  apiKey: string;
-  requestsLogPath: string;
-  databaseUrl?: string;
+  databaseUrl: string;
   directUrl?: string;
 }
 
@@ -50,9 +46,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     port: parsed.data.PORT,
     nodeEnv: parsed.data.NODE_ENV,
-    apiKey: parsed.data.API_KEY,
-    requestsLogPath: parsed.data.REQUESTS_LOG_PATH,
-    ...(parsed.data.DATABASE_URL ? { databaseUrl: parsed.data.DATABASE_URL } : {}),
+    databaseUrl: parsed.data.DATABASE_URL,
     ...(parsed.data.DIRECT_URL ? { directUrl: parsed.data.DIRECT_URL } : {}),
   };
 }

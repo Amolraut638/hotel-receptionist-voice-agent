@@ -1,9 +1,17 @@
-import type { ErrorRequestHandler, NextFunction, Request, Response } from 'express';
+import type { ErrorRequestHandler, NextFunction, Request, RequestHandler, Response } from 'express';
 import type { Logger } from '../lib/logger';
 
 interface BodyParserError extends Error {
   status?: number;
   type?: string;
+}
+
+export function asyncRoute(
+  handler: (req: Request, res: Response, next: NextFunction) => Promise<void>,
+): RequestHandler {
+  return (req, res, next) => {
+    void handler(req, res, next).catch(next);
+  };
 }
 
 export function requireObjectBody(req: Request, res: Response, next: NextFunction): void {

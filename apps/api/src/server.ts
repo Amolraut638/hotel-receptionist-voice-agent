@@ -1,13 +1,14 @@
 import { createApp } from './app';
 import { loadEnv } from './config/env';
 import { createLogger } from './lib/logger';
+import { createPrismaClient } from './lib/prisma';
 
 const config = loadEnv();
 const logger = createLogger(config.nodeEnv === 'test');
+const prisma = createPrismaClient(config.databaseUrl);
 
 const app = createApp({
-  apiKey: config.apiKey,
-  requestsLogPath: config.requestsLogPath,
+  prisma,
   logger,
 });
 
@@ -21,7 +22,9 @@ const server = app.listen(config.port, () => {
 function shutdown(signal: string): void {
   logger.info('Shutting down server', { signal });
   server.close(() => {
-    process.exit(0);
+    void prisma.$disconnect().finally(() => {
+      process.exit(0);
+    });
   });
 }
 

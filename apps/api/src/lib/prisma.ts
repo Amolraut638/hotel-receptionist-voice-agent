@@ -100,6 +100,11 @@ export function withNeonPoolerParams(rawUrl: string): string {
   return parsed.toString();
 }
 
+export const DEFAULT_TX_OPTIONS = {
+  timeout: 15_000,
+  maxWait: 10_000,
+} as const;
+
 export function createPrismaClient(databaseUrl?: string): PrismaClient {
   loadDotEnvFiles();
 
