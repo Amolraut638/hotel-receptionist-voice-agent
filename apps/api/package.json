@@ -17,7 +17,8 @@
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "prisma db seed",
-    "db:test:migrate": "tsx prisma/migrateTest.ts"
+    "db:test:migrate": "tsx prisma/migrateTest.ts",
+    "email:test": "tsx src/scripts/sendTestEmail.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

@@ -11,6 +11,11 @@ import {
 import { paiseToRupees } from '../../lib/money';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
+import {
+  type AlertsService,
+  enqueueHandoffAlert,
+  enqueueServiceRequestAlert,
+} from '../alerts/alerts.service';
 import { releaseExpiredBookingHolds } from './bookingHolds';
 import type {
   BookingCancelInput,
@@ -127,6 +132,7 @@ export type StaffConfirmResponse =
 
 export interface BookingsServiceOptions {
   now?: () => Date;
+  alertsService?: AlertsService;
 }
 
 interface LockedQuoteWithRoomRow {
@@ -270,31 +276,44 @@ export function createBookingsService(
       const windowCutoff = new Date(now.getTime() - VERIFY_WINDOW_MS);
       const lockedUntil = new Date(now.getTime() + VERIFY_WINDOW_MS);
 
-      await Promise.all(
-        scopeKeys.map((scopeKey) => {
-          const prev = existingAttempts.find((entry) => entry.scopeKey === scopeKey);
-          const inWindow = prev && prev.windowStart > windowCutoff;
-          const nextCount = inWindow ? prev.attemptCount + 1 : 1;
-          const nextWindowStart = inWindow ? prev.windowStart : now;
-          const nextLockedUntil = nextCount >= MAX_VERIFY_ATTEMPTS ? lockedUntil : null;
+      const attemptRows = scopeKeys.map((scopeKey) => {
+        const prev = existingAttempts.find((entry) => entry.scopeKey === scopeKey);
+        const inWindow = prev && prev.windowStart > windowCutoff;
+        const nextCount = inWindow ? prev.attemptCount + 1 : 1;
+        const nextWindowStart = inWindow ? prev.windowStart : now;
+        const nextLockedUntil = nextCount >= MAX_VERIFY_ATTEMPTS ? lockedUntil : null;
 
-          return tx.verificationAttempt.upsert({
-            where: { hotelId_scopeKey: { hotelId, scopeKey } },
-            update: {
-              attemptCount: nextCount,
-              windowStart: nextWindowStart,
-              lockedUntil: nextLockedUntil,
-            },
-            create: {
-              hotelId,
-              scopeKey,
-              attemptCount: 1,
-              windowStart: now,
-              lockedUntil: null,
-            },
-          });
-        }),
-      );
+        return Prisma.sql`(
+          ${crypto.randomUUID()}::uuid,
+          ${hotelId}::uuid,
+          ${scopeKey},
+          ${nextCount},
+          ${nextWindowStart},
+          ${nextLockedUntil},
+          ${now},
+          ${now}
+        )`;
+      });
+
+      await tx.$executeRaw`
+        INSERT INTO "VerificationAttempt" (
+          "id",
+          "hotelId",
+          "scopeKey",
+          "attemptCount",
+          "windowStart",
+          "lockedUntil",
+          "createdAt",
+          "updatedAt"
+        )
+        VALUES ${Prisma.join(attemptRows)}
+        ON CONFLICT ("hotelId", "scopeKey")
+        DO UPDATE SET
+          "attemptCount" = EXCLUDED."attemptCount",
+          "windowStart" = EXCLUDED."windowStart",
+          "lockedUntil" = EXCLUDED."lockedUntil",
+          "updatedAt" = EXCLUDED."updatedAt"
+      `;
 
       // Identical failure response regardless of whether booking_ref exists or phone mismatches.
       return {
@@ -319,8 +338,9 @@ export function createBookingsService(
   return {
     async createBooking(hotel: AuthenticatedHotel, input: BookingInput): Promise<BookingResponse> {
       const now = getNow();
+      const alertsToDispatch: string[] = [];
 
-      return prisma.$transaction(async (tx) => {
+      const response = await prisma.$transaction<BookingResponse>(async (tx) => {
         const lockedQuotes = await tx.$queryRaw<LockedQuoteWithRoomRow[]>`
           SELECT q.id, q."quoteCode", q."hotelId", q."roomTypeId", q."checkInDate", q.nights,
                  q."guestsCount", q."roomsCount", q."quotedRatePaise", q."totalBeforeTaxPaise",
@@ -404,7 +424,8 @@ export function createBookingsService(
         }
 
         // Release any expired holds inside the transaction before checking overlap and inventory.
-        await releaseExpiredBookingHolds(tx, hotel.id, now);
+        const releaseResult = await releaseExpiredBookingHolds(tx, hotel.id, now);
+        alertsToDispatch.push(...releaseResult.createdAlertIds);
 
         const checkOutDate = addUtcDays(quote.checkInDate, quote.nights);
         const overlappingBooking = await tx.booking.findFirst({
@@ -420,6 +441,7 @@ export function createBookingsService(
         });
 
         if (overlappingBooking) {
+          const dupDetails = `Duplicate stay request via quote ${quote.quoteCode} for ${String(quote.roomsCount)} ${quote.roomName} room(s) from ${formatUtcDateIso(quote.checkInDate)} for ${String(quote.nights)} night(s).`;
           const handoff = await tx.handoff.create({
             data: {
               hotelId: hotel.id,
@@ -428,7 +450,7 @@ export function createBookingsService(
               category: 'duplicate_booking',
               priority: 'NORMAL',
               status: 'OPEN',
-              details: `Duplicate stay request via quote ${quote.quoteCode} for ${String(quote.roomsCount)} ${quote.roomName} room(s) from ${formatUtcDateIso(quote.checkInDate)} for ${String(quote.nights)} night(s).`,
+              details: dupDetails,
               callerName: input.name,
               callerPhone: input.phone,
               metadata: {
@@ -441,6 +463,22 @@ export function createBookingsService(
               },
             },
           });
+
+          const dupAlertId = await enqueueHandoffAlert(
+            tx,
+            {
+              hotelId: hotel.id,
+              hotelName: hotel.name,
+              recipientEmail: hotel.alertEmail,
+              handoffId: handoff.id,
+              category: 'duplicate_booking',
+              priority: 'NORMAL',
+              details: dupDetails,
+              callerPhone: input.phone,
+            },
+            now,
+          );
+          alertsToDispatch.push(dupAlertId);
 
           // Never return the existing booking_ref or any existing booking details on a separate quote.
           return {
@@ -579,6 +617,9 @@ export function createBookingsService(
           say: `Booking request ${bookingRef} noted, NOT confirmed. Staff will send the booking link.`,
         };
       }, DEFAULT_TX_OPTIONS);
+
+      options.alertsService?.dispatchAlertsBestEffort(alertsToDispatch);
+      return response;
     },
 
     async lookupBooking(
@@ -586,9 +627,11 @@ export function createBookingsService(
       input: BookingLookupInput,
     ): Promise<BookingLookupResponse> {
       const now = getNow();
+      const alertsToDispatch: string[] = [];
 
-      return prisma.$transaction(async (tx) => {
-        await releaseExpiredBookingHolds(tx, hotel.id, now);
+      const response = await prisma.$transaction<BookingLookupResponse>(async (tx) => {
+        const releaseResult = await releaseExpiredBookingHolds(tx, hotel.id, now);
+        alertsToDispatch.push(...releaseResult.createdAlertIds);
         const verified = await verifyBookingAccess(
           tx,
           hotel.id,
@@ -620,6 +663,9 @@ export function createBookingsService(
           say: describeStatusForCaller(booking.bookingRef, booking.status),
         };
       }, DEFAULT_TX_OPTIONS);
+
+      options.alertsService?.dispatchAlertsBestEffort(alertsToDispatch);
+      return response;
     },
 
     async requestBookingChange(
@@ -627,9 +673,11 @@ export function createBookingsService(
       input: BookingChangeInput,
     ): Promise<BookingRequestMutationResponse> {
       const now = getNow();
+      const alertsToDispatch: string[] = [];
 
-      return prisma.$transaction(async (tx) => {
-        await releaseExpiredBookingHolds(tx, hotel.id, now);
+      const response = await prisma.$transaction<BookingRequestMutationResponse>(async (tx) => {
+        const releaseResult = await releaseExpiredBookingHolds(tx, hotel.id, now);
+        alertsToDispatch.push(...releaseResult.createdAlertIds);
         const verified = await verifyBookingAccess(
           tx,
           hotel.id,
@@ -696,6 +744,24 @@ export function createBookingsService(
           },
         });
 
+        const alertId = await enqueueServiceRequestAlert(
+          tx,
+          {
+            hotelId: hotel.id,
+            hotelName: hotel.name,
+            recipientEmail: hotel.alertEmail,
+            serviceRequestId: reqRecord.id,
+            requestType: 'BOOKING_CHANGE',
+            priority: 'NORMAL',
+            details: input.details,
+            callerPhone: booking.guest.phone,
+            requestedFor: input.requested_check_in_date ?? null,
+            bookingRef: booking.bookingRef,
+          },
+          now,
+        );
+        alertsToDispatch.push(alertId);
+
         return {
           verified: true,
           saved: true,
@@ -705,6 +771,9 @@ export function createBookingsService(
           say: 'Change request noted, NOT confirmed. Our team will review it and call you back.',
         };
       }, DEFAULT_TX_OPTIONS);
+
+      options.alertsService?.dispatchAlertsBestEffort(alertsToDispatch);
+      return response;
     },
 
     async requestBookingCancellation(
@@ -712,9 +781,11 @@ export function createBookingsService(
       input: BookingCancelInput,
     ): Promise<BookingRequestMutationResponse> {
       const now = getNow();
+      const alertsToDispatch: string[] = [];
 
-      return prisma.$transaction(async (tx) => {
-        await releaseExpiredBookingHolds(tx, hotel.id, now);
+      const response = await prisma.$transaction<BookingRequestMutationResponse>(async (tx) => {
+        const releaseResult = await releaseExpiredBookingHolds(tx, hotel.id, now);
+        alertsToDispatch.push(...releaseResult.createdAlertIds);
         const verified = await verifyBookingAccess(
           tx,
           hotel.id,
@@ -754,6 +825,23 @@ export function createBookingsService(
           },
         });
 
+        const alertId = await enqueueServiceRequestAlert(
+          tx,
+          {
+            hotelId: hotel.id,
+            hotelName: hotel.name,
+            recipientEmail: hotel.alertEmail,
+            serviceRequestId: reqRecord.id,
+            requestType: 'BOOKING_CANCELLATION',
+            priority: 'NORMAL',
+            details: input.reason,
+            callerPhone: booking.guest.phone,
+            bookingRef: booking.bookingRef,
+          },
+          now,
+        );
+        alertsToDispatch.push(alertId);
+
         return {
           verified: true,
           saved: true,
@@ -763,6 +851,9 @@ export function createBookingsService(
           say: 'Cancellation request noted, NOT confirmed. Our team will review it and follow up with you.',
         };
       }, DEFAULT_TX_OPTIONS);
+
+      options.alertsService?.dispatchAlertsBestEffort(alertsToDispatch);
+      return response;
     },
 
     async confirmBookingByStaff(
@@ -773,9 +864,11 @@ export function createBookingsService(
       const now = getNow();
       const trimmed = bookingIdOrRef.trim();
       const isUuid = UUID_RE.test(trimmed);
+      const alertsToDispatch: string[] = [];
 
-      return prisma.$transaction(async (tx) => {
-        await releaseExpiredBookingHolds(tx, hotelId, now);
+      const response = await prisma.$transaction<StaffConfirmResponse>(async (tx) => {
+        const releaseResult = await releaseExpiredBookingHolds(tx, hotelId, now);
+        alertsToDispatch.push(...releaseResult.createdAlertIds);
 
         const rows = isUuid
           ? await tx.$queryRaw<Array<{ id: string; bookingRef: string; status: BookingStatus }>>`
@@ -833,6 +926,9 @@ export function createBookingsService(
           confirmed_at: now.toISOString(),
         };
       }, DEFAULT_TX_OPTIONS);
+
+      options.alertsService?.dispatchAlertsBestEffort(alertsToDispatch);
+      return response;
     },
   };
 }

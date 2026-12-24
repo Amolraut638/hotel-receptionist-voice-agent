@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 import express, { type Express } from 'express';
+import { createResendEmailSender, type EmailSender } from './integrations/email/resend';
 import { createLogger, type Logger } from './lib/logger';
 import { createHotelAuthMiddleware } from './middleware/auth';
 import {
@@ -9,12 +10,15 @@ import {
   requireObjectBody,
 } from './middleware/errors';
 import { createRateLimitMiddleware } from './middleware/rateLimit';
+import { type AlertsService, createAlertsService } from './modules/alerts/alerts.service';
 import { createBookingsRouter } from './modules/bookings/bookings.routes';
 import { createBookingsService } from './modules/bookings/bookings.service';
 import { createFaqsRouter } from './modules/faqs/faqs.routes';
 import { createFaqsService } from './modules/faqs/faqs.service';
 import { createHandoffsRouter } from './modules/handoffs/handoffs.routes';
 import { createHandoffsService } from './modules/handoffs/handoffs.service';
+import { createMaintenanceRouter } from './modules/maintenance/maintenance.routes';
+import { createMaintenanceService } from './modules/maintenance/maintenance.service';
 import { createQuotesRouter } from './modules/quotes/quotes.routes';
 import { createQuotesService } from './modules/quotes/quotes.service';
 import { createRoomsService } from './modules/rooms/rooms.service';
@@ -26,6 +30,12 @@ export interface CreateAppOptions {
   logger?: Logger;
   now?: () => Date;
   verificationRateLimitMax?: number;
+  emailSender?: EmailSender;
+  alertsService?: AlertsService;
+  resendApiKey?: string;
+  emailFrom?: string;
+  nodeEnv?: string;
+  maintenanceSecret?: string;
 }
 
 const JSON_TOOL_ROUTES = [
@@ -50,6 +60,25 @@ export function createApp(options: CreateAppOptions): Express {
 
   app.disable('x-powered-by');
 
+  const emailSender =
+    options.emailSender ??
+    createResendEmailSender({
+      ...(options.resendApiKey ? { apiKey: options.resendApiKey } : {}),
+      from: options.emailFrom ?? 'Hotel Receptionist <onboarding@resend.dev>',
+      nodeEnv: options.nodeEnv ?? process.env.NODE_ENV ?? 'development',
+    });
+
+  const alertsService =
+    options.alertsService ??
+    createAlertsService(options.prisma, emailSender, {
+      logger,
+      ...(options.now ? { now: options.now } : {}),
+    });
+
+  const maintenanceService = createMaintenanceService(options.prisma, alertsService, {
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   app.get(
     '/health',
     asyncRoute(async (_req, res) => {
@@ -57,6 +86,9 @@ export function createApp(options: CreateAppOptions): Express {
       res.status(200).json({ ok: true });
     }),
   );
+
+  // Protected by MAINTENANCE_SECRET header rather than hotel x-api-key.
+  app.use(createMaintenanceRouter(maintenanceService, options.maintenanceSecret));
 
   app.use(createHotelAuthMiddleware(options.prisma));
 
@@ -78,14 +110,23 @@ export function createApp(options: CreateAppOptions): Express {
   const roomsService = createRoomsService(options.prisma);
   const quotesService = createQuotesService(options.prisma, roomsService, {
     ...(options.now ? { now: options.now } : {}),
+    alertsService,
   });
   const bookingsService = createBookingsService(options.prisma, {
     ...(options.now ? { now: options.now } : {}),
+    alertsService,
   });
-  const handoffsService = createHandoffsService(options.prisma);
-  const faqsService = createFaqsService(options.prisma);
+  const handoffsService = createHandoffsService(options.prisma, {
+    ...(options.now ? { now: options.now } : {}),
+    alertsService,
+  });
+  const faqsService = createFaqsService(options.prisma, {
+    ...(options.now ? { now: options.now } : {}),
+    alertsService,
+  });
   const serviceRequestsService = createServiceRequestsService(options.prisma, {
     ...(options.now ? { now: options.now } : {}),
+    alertsService,
   });
 
   app.use(createQuotesRouter(quotesService));

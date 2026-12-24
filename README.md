@@ -6,41 +6,53 @@ Production-oriented cloud TypeScript/Express/Neon Postgres backend for an AI voi
 
 - **Database**: Neon Serverless Postgres in Singapore (`aws-ap-southeast-1`) using pooled connections (`DATABASE_URL`) at runtime and direct unpooled connections (`DIRECT_URL`) for Prisma migrations, plus a separate Neon branch (`TEST_DATABASE_URL`) for automated tests
 - **API Hosting** (Step 7): Render (Singapore region), stateless with zero server-disk data storage
-- **Staff Email Alerts** (Step 6): Resend HTTP API
+- **Staff Email Alerts** (Step 6): Resend HTTP API (`POST https://api.resend.com/emails`) with transactional DB outbox (`StaffAlert`), priority subjects, minimal PII, idempotency keys, and exponential backoff retries
+- **Scheduled Maintenance**: `POST /internal/maintenance` (protected by `x-maintenance-secret`), triggered via [maintenance.yml](file:///c:/Users/ASUS/Downloads/hotel-receptionist/.github/workflows/maintenance.yml) or `cron-job.org` / Render Cron Jobs (see [maintenance.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/docs/maintenance.md))
 - **Staff Dashboard** (Step 8): Vercel (React)
 
-## Current Working Features (Step 5)
+## Current Working Features (Step 6)
 
 - Strict TypeScript + Express API (`apps/api`) backed entirely by Neon Postgres (zero server-disk storage)
 - `GET /health` database readiness check and per-hotel `x-api-key` authentication verified against `Hotel.apiKeyHash` (SHA-256)
 - **Quotes, Bargaining & Bookings**:
   - `POST /quote`: IST / hotel-timezone date validation, date-wise `RoomDailyInventory`, configurable hotel tax calculation, and mandatory contact capture for >5 room group-booking handoffs
   - `POST /bargain`: transactional step-down toward date-wise floor rate (never exposed to AI, max 5 rounds, 30-min TTL)
-  - `POST /booking`: row-locked transactional booking request (`status: REQUESTED`, `BK-...`), private duplicate-stay handoff (without leaking existing booking refs), and configurable per-hotel hold expiry (`bookingHoldMinutes`) with atomic lazy release (`expired_hold` handoff on expiry)
+  - `POST /booking`: row-locked transactional booking request (`status: REQUESTED`, `BK-...`), private duplicate-stay handoff (without leaking existing booking refs), and configurable per-hotel hold expiry (`bookingHoldMinutes`) with atomic lazy release (`expired_hold` handoff + alert on expiry)
   - `POST /booking/lookup`, `/booking/change`, `/booking/cancel`: verified by `booking_ref` + `phone` with identical failure messages (no booking-existence leaks), DB + IP rate limiting on repeated verification attempts, and change/cancel logged strictly as `ServiceRequest` rows for staff without mutating the booking
   - Staff-only `bookingsService.confirmBookingByStaff` (not exposed on voice routes; stops hold expiry when staff marks `CONFIRMED`)
 - **Guest Services, Complaints & Hotel FAQs**:
   - `POST /requests/housekeeping`, `/requests/wakeup`, `/requests/restaurant`, `/requests/taxi`, `/requests/complaint` (`HIGH` priority for complaints)
   - `POST /faq`: per-hotel `HotelFaq` + hotel/room facts lookup in Postgres; automatically hands off missing answers, `health` questions (`HIGH`), and emergencies (`URGENT` + dial `112`)
   - `POST /handoff`: general and priority-classified escalation
+- **Staff Email Alerts & Maintenance**:
+  - Every `Handoff` and `ServiceRequest` (including `expired_hold`) saves a `StaffAlert` row in the same DB transaction before non-blocking Resend delivery
+  - Subject lines mark `[URGENT]`, `[HIGH PRIORITY]`, or `[Action Needed]`; email bodies keep PII minimal (masked phones `******1234`, no raw numbers)
+  - Concurrency-safe `FOR UPDATE SKIP LOCKED` claiming + `Idempotency-Key` + exponential backoff (up to 5 attempts)
+  - `POST /internal/maintenance`: protected endpoint that releases expired holds across hotels and delivers pending/due alert retries
 - **Voice Agent Prompt & Bolna Custom Functions**:
-  - Updated [agent/prompt.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/prompt.md) (room type before quoting, `"kal"`/relative date conversion in IST, strict verification and safety rules)
-  - 13 Bolna `custom_task` definitions under [agent/tools](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/tools)
+  - Updated [agent/prompt.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/prompt.md) and 13 Bolna `custom_task` JSON definitions under [agent/tools](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/tools)
 
-## Known Limits (To Be Built in Steps 6–9)
+## Known Limits (To Be Built in Steps 7–9)
 
-- Resend staff email alerts with priority and retry come in Step 6
 - Live Render deployment, Bolna webhook & transcript checks, Vercel staff dashboard, masked phone log redaction, and GitHub Actions CI come in Steps 7–9
+- Using `onboarding@resend.dev` in Resend can only deliver to your own Resend account email; verify a custom sender domain in Resend (`EMAIL_FROM`) before onboarding live hotels
 
 ## Environment Variables
 
-Copy `.env.example` to `.env` (never commit `.env`) and set **3** variables:
+Copy `.env.example` to `.env` (never commit `.env`):
 
-- `DATABASE_URL` (Neon main branch **pooled** `-pooler` URL in Singapore `ap-southeast-1`, with `?sslmode=require&pgbouncer=true&connect_timeout=30`)
-- `DIRECT_URL` (Neon main branch **direct** URL without `-pooler`, with `?sslmode=require&connect_timeout=30`)
+- `DATABASE_URL` (Neon main branch **pooled** `-pooler` URL in Singapore `ap-southeast-1`)
+- `DIRECT_URL` (Neon main branch **direct** URL without `-pooler`)
 - `TEST_DATABASE_URL` (Neon separate **test** branch pooled URL)
+- `RESEND_API_KEY` (Resend API key for staff email alerts)
+- `EMAIL_FROM` (sender address, defaults to `Hotel Receptionist <onboarding@resend.dev>`)
+- `MAINTENANCE_SECRET` (>=16 char secret protecting `POST /internal/maintenance`)
 
-Optional overrides (`PORT`, `NODE_ENV`, `SEED_SUNRISE_API_KEY`, `SEED_HIMALAYAN_API_KEY`) have safe defaults in code.
+## Send One Real Test Email (Step 6 Smoke Test)
+
+```powershell
+Push-Location apps/api; npm run email:test -- your-email@example.com; Pop-Location
+```
 
 ## Verification Commands (PowerShell)
 

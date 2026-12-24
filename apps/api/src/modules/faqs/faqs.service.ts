@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
+import { type AlertsService, enqueueHandoffAlert } from '../alerts/alerts.service';
 import type { FaqInput } from './faqs.schema';
 
 export type FaqResponse =
@@ -20,6 +21,11 @@ export type FaqResponse =
       health_handoff?: true;
       say: string;
     };
+
+export interface FaqsServiceOptions {
+  alertsService?: AlertsService;
+  now?: () => Date;
+}
 
 export interface FaqsService {
   answerOrHandoff: (hotel: AuthenticatedHotel, input: FaqInput) => Promise<FaqResponse>;
@@ -116,14 +122,22 @@ function containsAnyPhrase(normalizedText: string, phrases: string[]): boolean {
   return phrases.some((phrase) => normalizedText.includes(phrase));
 }
 
-export function createFaqsService(prisma: PrismaClient): FaqsService {
+export function createFaqsService(
+  prisma: PrismaClient,
+  options: FaqsServiceOptions = {},
+): FaqsService {
+  const getNow = options.now ?? (() => new Date());
+
   async function createFaqHandoff(
     hotel: AuthenticatedHotel,
     input: FaqInput,
     category: 'emergency' | 'health' | 'faq_missing',
     priority: 'URGENT' | 'HIGH' | 'NORMAL',
   ): Promise<string> {
-    const handoff = await prisma.$transaction(async (tx) => {
+    const now = getNow();
+    const details = `Caller question: ${input.question}`;
+
+    const { handoff, alertId } = await prisma.$transaction(async (tx) => {
       let guestId: string | null = null;
       if (input.phone.length > 0) {
         const guest = await tx.guest.upsert({
@@ -143,20 +157,39 @@ export function createFaqsService(prisma: PrismaClient): FaqsService {
         guestId = guest.id;
       }
 
-      return tx.handoff.create({
+      const createdHandoff = await tx.handoff.create({
         data: {
           hotelId: hotel.id,
           guestId,
           category,
           priority,
           status: 'OPEN',
-          details: `Caller question: ${input.question}`,
+          details,
           callerName: input.name.length > 0 ? input.name : null,
           callerPhone: input.phone.length > 0 ? input.phone : null,
           metadata: { question: input.question },
         },
       });
+
+      const createdAlertId = await enqueueHandoffAlert(
+        tx,
+        {
+          hotelId: hotel.id,
+          hotelName: hotel.name,
+          recipientEmail: hotel.alertEmail,
+          handoffId: createdHandoff.id,
+          category,
+          priority,
+          details,
+          callerPhone: createdHandoff.callerPhone,
+        },
+        now,
+      );
+
+      return { handoff: createdHandoff, alertId: createdAlertId };
     }, DEFAULT_TX_OPTIONS);
+
+    options.alertsService?.dispatchAlertsBestEffort([alertId]);
 
     return handoff.id;
   }

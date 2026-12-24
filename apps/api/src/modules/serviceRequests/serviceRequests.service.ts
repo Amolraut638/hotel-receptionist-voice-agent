@@ -2,6 +2,7 @@ import type { HandoffPriority, Prisma, PrismaClient, ServiceRequestType } from '
 import { getTodayIsoInTimeZone, validateCheckInAndStay } from '../../lib/dates';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
+import { type AlertsService, enqueueServiceRequestAlert } from '../alerts/alerts.service';
 import type {
   ComplaintInput,
   HousekeepingInput,
@@ -22,6 +23,7 @@ export type ServiceRequestResponse =
 
 export interface ServiceRequestsServiceOptions {
   now?: () => Date;
+  alertsService?: AlertsService;
 }
 
 export interface ServiceRequestsService {
@@ -67,7 +69,9 @@ export function createServiceRequestsService(
   const getNow = options.now ?? (() => new Date());
 
   async function persistRequest(args: PersistRequestArgs): Promise<ServiceRequestResponse> {
-    const created = await prisma.$transaction(async (tx) => {
+    const now = getNow();
+
+    const { created, alertId } = await prisma.$transaction(async (tx) => {
       let guestId: string | null = null;
       if (args.phone.length > 0) {
         const guest = await tx.guest.upsert({
@@ -87,7 +91,7 @@ export function createServiceRequestsService(
         guestId = guest.id;
       }
 
-      return tx.serviceRequest.create({
+      const createdRequest = await tx.serviceRequest.create({
         data: {
           hotelId: args.hotel.id,
           guestId,
@@ -102,7 +106,28 @@ export function createServiceRequestsService(
           ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
         },
       });
+
+      const createdAlertId = await enqueueServiceRequestAlert(
+        tx,
+        {
+          hotelId: args.hotel.id,
+          hotelName: args.hotel.name,
+          recipientEmail: args.hotel.alertEmail,
+          serviceRequestId: createdRequest.id,
+          requestType: createdRequest.type,
+          priority: createdRequest.priority,
+          details: createdRequest.details,
+          callerPhone: createdRequest.callerPhone,
+          roomNumber: createdRequest.roomNumber,
+          requestedFor: createdRequest.requestedFor,
+        },
+        now,
+      );
+
+      return { created: createdRequest, alertId: createdAlertId };
     }, DEFAULT_TX_OPTIONS);
+
+    options.alertsService?.dispatchAlertsBestEffort([alertId]);
 
     return {
       saved: true,

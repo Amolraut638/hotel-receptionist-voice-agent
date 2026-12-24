@@ -1,6 +1,7 @@
 import type { HandoffPriority, PrismaClient } from '@prisma/client';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
+import { type AlertsService, enqueueHandoffAlert } from '../alerts/alerts.service';
 import type { HandoffInput } from './handoffs.schema';
 
 export type HandoffResponse =
@@ -12,6 +13,11 @@ export type HandoffResponse =
       say: string;
     }
   | { error: string };
+
+export interface HandoffsServiceOptions {
+  alertsService?: AlertsService;
+  now?: () => Date;
+}
 
 export interface HandoffsService {
   createHandoff: (hotel: AuthenticatedHotel, input: HandoffInput) => Promise<HandoffResponse>;
@@ -30,12 +36,18 @@ function classifyPriority(category: string): HandoffPriority {
   return 'NORMAL';
 }
 
-export function createHandoffsService(prisma: PrismaClient): HandoffsService {
+export function createHandoffsService(
+  prisma: PrismaClient,
+  options: HandoffsServiceOptions = {},
+): HandoffsService {
+  const getNow = options.now ?? (() => new Date());
+
   return {
     async createHandoff(hotel: AuthenticatedHotel, input: HandoffInput): Promise<HandoffResponse> {
       const priority = classifyPriority(input.category);
+      const now = getNow();
 
-      const handoff = await prisma.$transaction(async (tx) => {
+      const { handoff, alertId } = await prisma.$transaction(async (tx) => {
         let guestId: string | null = null;
         if (input.phone.length > 0) {
           const guest = await tx.guest.upsert({
@@ -55,7 +67,7 @@ export function createHandoffsService(prisma: PrismaClient): HandoffsService {
           guestId = guest.id;
         }
 
-        return tx.handoff.create({
+        const createdHandoff = await tx.handoff.create({
           data: {
             hotelId: hotel.id,
             guestId,
@@ -68,7 +80,27 @@ export function createHandoffsService(prisma: PrismaClient): HandoffsService {
             roomNumber: input.room_no.length > 0 ? input.room_no : null,
           },
         });
+
+        const createdAlertId = await enqueueHandoffAlert(
+          tx,
+          {
+            hotelId: hotel.id,
+            hotelName: hotel.name,
+            recipientEmail: hotel.alertEmail,
+            handoffId: createdHandoff.id,
+            category: createdHandoff.category,
+            priority: createdHandoff.priority,
+            details: createdHandoff.details,
+            callerPhone: createdHandoff.callerPhone,
+            roomNumber: createdHandoff.roomNumber,
+          },
+          now,
+        );
+
+        return { handoff: createdHandoff, alertId: createdAlertId };
       }, DEFAULT_TX_OPTIONS);
+
+      options.alertsService?.dispatchAlertsBestEffort([alertId]);
 
       const say = EMERGENCY_CATEGORIES.has(input.category)
         ? 'For an emergency, please dial 112 immediately. Passed to the team.'

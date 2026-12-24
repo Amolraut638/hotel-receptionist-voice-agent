@@ -54,6 +54,14 @@ enum HandoffStatus {
   RESOLVED
 }
 
+enum StaffAlertStatus {
+  PENDING
+  SENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
 model Hotel {
   id           String   @id @default(uuid()) @db.Uuid
   slug         String   @unique
@@ -82,6 +90,7 @@ model Hotel {
   faqs                 HotelFaq[]
   serviceRequests      ServiceRequest[]
   verificationAttempts VerificationAttempt[]
+  staffAlerts          StaffAlert[]
 }
 
 model RoomType {
@@ -228,9 +237,10 @@ model Handoff {
   createdAt   DateTime        @default(now())
   updatedAt   DateTime        @updatedAt
 
-  hotel   Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
-  guest   Guest?   @relation(fields: [guestId], references: [id], onDelete: SetNull)
-  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  hotel      Hotel       @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  guest      Guest?      @relation(fields: [guestId], references: [id], onDelete: SetNull)
+  booking    Booking?    @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  staffAlert StaffAlert?
 
   @@index([hotelId, status, priority])
 }
@@ -269,12 +279,41 @@ model ServiceRequest {
   createdAt    DateTime             @default(now())
   updatedAt    DateTime             @updatedAt
 
-  hotel   Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
-  guest   Guest?   @relation(fields: [guestId], references: [id], onDelete: SetNull)
-  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  hotel      Hotel       @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  guest      Guest?      @relation(fields: [guestId], references: [id], onDelete: SetNull)
+  booking    Booking?    @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  staffAlert StaffAlert?
 
   @@index([hotelId, type, status])
   @@index([hotelId, bookingId])
+}
+
+model StaffAlert {
+  id                String           @id @default(uuid()) @db.Uuid
+  hotelId           String           @db.Uuid
+  handoffId         String?          @unique @db.Uuid
+  serviceRequestId  String?          @unique @db.Uuid
+  recipientEmail    String?
+  priority          HandoffPriority
+  status            StaffAlertStatus @default(PENDING)
+  subject           String
+  bodyText          String
+  attempts          Int              @default(0)
+  maxAttempts       Int              @default(5)
+  nextAttemptAt     DateTime         @default(now())
+  lockedAt          DateTime?
+  sentAt            DateTime?
+  providerMessageId String?
+  lastError         String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  hotel          Hotel           @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  handoff        Handoff?        @relation(fields: [handoffId], references: [id], onDelete: Cascade)
+  serviceRequest ServiceRequest? @relation(fields: [serviceRequestId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([hotelId, status])
 }
 
 model VerificationAttempt {

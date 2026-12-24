@@ -3,11 +3,20 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 
+const emptyToUndefined = (val: unknown) =>
+  typeof val === 'string' && val.trim() === '' ? undefined : val;
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL environment variable is required'),
   DIRECT_URL: z.string().min(1).optional(),
+  RESEND_API_KEY: z.preprocess(emptyToUndefined, z.string().min(1).optional()),
+  EMAIL_FROM: z.preprocess(
+    emptyToUndefined,
+    z.string().min(3).default('Hotel Receptionist <onboarding@resend.dev>'),
+  ),
+  MAINTENANCE_SECRET: z.preprocess(emptyToUndefined, z.string().min(16).optional()),
 });
 
 export interface AppConfig {
@@ -15,6 +24,9 @@ export interface AppConfig {
   nodeEnv: 'development' | 'test' | 'production';
   databaseUrl: string;
   directUrl?: string;
+  resendApiKey?: string;
+  emailFrom: string;
+  maintenanceSecret?: string;
 }
 
 export function loadDotEnvFiles(): void {
@@ -47,6 +59,11 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppConfig {
     port: parsed.data.PORT,
     nodeEnv: parsed.data.NODE_ENV,
     databaseUrl: parsed.data.DATABASE_URL,
+    emailFrom: parsed.data.EMAIL_FROM,
     ...(parsed.data.DIRECT_URL ? { directUrl: parsed.data.DIRECT_URL } : {}),
+    ...(parsed.data.RESEND_API_KEY ? { resendApiKey: parsed.data.RESEND_API_KEY } : {}),
+    ...(parsed.data.MAINTENANCE_SECRET
+      ? { maintenanceSecret: parsed.data.MAINTENANCE_SECRET }
+      : {}),
   };
 }

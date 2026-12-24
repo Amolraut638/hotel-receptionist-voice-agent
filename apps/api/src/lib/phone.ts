@@ -1,4 +1,5 @@
 const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
+const TEXT_PHONE_RE = /(?:\+?91[\s-]*)?(?:\b0)?[6-9]\d{4}[\s-]?\d{5}\b/g;
 
 export function normalizeIndianPhone(input: string): string | null {
   const stripped = input.trim().replace(/[\s()-]/g, '');
@@ -21,4 +22,8 @@ export function maskPhone(phone: string): string {
     return '****';
   }
   return `${'*'.repeat(normalized.length - 4)}${normalized.slice(-4)}`;
+}
+
+export function maskPhonesInText(text: string): string {
+  return text.replace(TEXT_PHONE_RE, (match) => maskPhone(match));
 }

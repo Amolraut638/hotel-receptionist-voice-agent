@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { formatUtcDateIso, getStayDates } from '../../lib/dates';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
+import { buildHandoffAlertRecord } from '../alerts/alerts.service';
 
 export type DbClient = PrismaClient | Prisma.TransactionClient;
 
@@ -16,6 +18,8 @@ interface ExpiredBookingRow {
   guestPhone: string;
   roomCode: string;
   roomName: string;
+  hotelName: string;
+  hotelAlertEmail: string | null;
 }
 
 interface LockedInventoryRow {
@@ -28,6 +32,7 @@ interface LockedInventoryRow {
 export interface ReleaseExpiredHoldsResult {
   releasedCount: number;
   releasedBookingIds: string[];
+  createdAlertIds: string[];
 }
 
 function isPrismaClient(db: DbClient): db is PrismaClient {
@@ -44,10 +49,12 @@ async function releaseExpiredHoldsInTx(
   const expiredBookings = await tx.$queryRaw<ExpiredBookingRow[]>`
     SELECT b.id, b."bookingRef", b."guestId", b."roomTypeId", b."checkInDate", b.nights, b."roomsCount",
            g.name AS "guestName", g.phone AS "guestPhone",
-           r.code AS "roomCode", r.name AS "roomName"
+           r.code AS "roomCode", r.name AS "roomName",
+           h.name AS "hotelName", h."alertEmail" AS "hotelAlertEmail"
     FROM "Booking" b
     JOIN "Guest" g ON g.id = b."guestId"
     JOIN "RoomType" r ON r.id = b."roomTypeId"
+    JOIN "Hotel" h ON h.id = b."hotelId"
     WHERE b."hotelId" = ${hotelId}::uuid
       AND b.status = 'REQUESTED'::"BookingStatus"
       AND b."holdReleasedAt" IS NULL
@@ -58,7 +65,7 @@ async function releaseExpiredHoldsInTx(
   `;
 
   if (expiredBookings.length === 0) {
-    return { releasedCount: 0, releasedBookingIds: [] };
+    return { releasedCount: 0, releasedBookingIds: [], createdAlertIds: [] };
   }
 
   const releaseByNightKey = new Map<
@@ -129,7 +136,56 @@ async function releaseExpiredHoldsInTx(
     }
   }
 
+  const handoffRecords = expiredBookings.map((booking) => {
+    const checkInIso = formatUtcDateIso(booking.checkInDate);
+    const handoffId = crypto.randomUUID();
+    const alertId = crypto.randomUUID();
+    const details = `Booking hold ${booking.bookingRef} expired without staff confirmation (${String(booking.roomsCount)} ${booking.roomName} room(s), check-in ${checkInIso} for ${String(booking.nights)} night(s)); held rooms released.`;
+
+    return {
+      handoff: {
+        id: handoffId,
+        hotelId,
+        guestId: booking.guestId,
+        bookingId: booking.id,
+        category: 'expired_hold',
+        priority: 'NORMAL' as const,
+        status: 'OPEN' as const,
+        details,
+        callerName: booking.guestName,
+        callerPhone: booking.guestPhone,
+        metadata: {
+          booking_ref: booking.bookingRef,
+          room: booking.roomCode,
+          check_in_date: checkInIso,
+          nights: booking.nights,
+          rooms: booking.roomsCount,
+        },
+      },
+      alert: {
+        id: alertId,
+        ...buildHandoffAlertRecord(
+          {
+            hotelId,
+            hotelName: booking.hotelName,
+            recipientEmail: booking.hotelAlertEmail,
+            handoffId,
+            category: 'expired_hold',
+            priority: 'NORMAL',
+            details,
+            callerPhone: booking.guestPhone,
+          },
+          now,
+        ),
+      },
+    };
+  });
+
   const expiredIds = expiredBookings.map((booking) => booking.id);
+  const createdAlertIds = handoffRecords
+    .filter((item) => item.alert.status === 'PENDING')
+    .map((item) => item.alert.id);
+
   const [updateResult] = await Promise.all([
     tx.booking.updateMany({
       where: {
@@ -144,33 +200,18 @@ async function releaseExpiredHoldsInTx(
       },
     }),
     tx.handoff.createMany({
-      data: expiredBookings.map((booking) => {
-        const checkInIso = formatUtcDateIso(booking.checkInDate);
-        return {
-          hotelId,
-          guestId: booking.guestId,
-          bookingId: booking.id,
-          category: 'expired_hold',
-          priority: 'NORMAL',
-          status: 'OPEN',
-          details: `Booking hold ${booking.bookingRef} expired without staff confirmation (${String(booking.roomsCount)} ${booking.roomName} room(s), check-in ${checkInIso} for ${String(booking.nights)} night(s)); held rooms released.`,
-          callerName: booking.guestName,
-          callerPhone: booking.guestPhone,
-          metadata: {
-            booking_ref: booking.bookingRef,
-            room: booking.roomCode,
-            check_in_date: checkInIso,
-            nights: booking.nights,
-            rooms: booking.roomsCount,
-          },
-        };
-      }),
+      data: handoffRecords.map((item) => item.handoff),
     }),
   ]);
+
+  await tx.staffAlert.createMany({
+    data: handoffRecords.map((item) => item.alert),
+  });
 
   return {
     releasedCount: updateResult.count,
     releasedBookingIds: expiredIds,
+    createdAlertIds,
   };
 }
 
@@ -190,7 +231,7 @@ export async function releaseExpiredBookingHolds(
       select: { id: true },
     });
     if (!candidate) {
-      return { releasedCount: 0, releasedBookingIds: [] };
+      return { releasedCount: 0, releasedBookingIds: [], createdAlertIds: [] };
     }
 
     return db.$transaction((tx) => releaseExpiredHoldsInTx(tx, hotelId, now), DEFAULT_TX_OPTIONS);

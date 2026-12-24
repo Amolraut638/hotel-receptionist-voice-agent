@@ -5,6 +5,7 @@ import { calculateStayTotals, paiseToRupees } from '../../lib/money';
 import { normalizeIndianPhone } from '../../lib/phone';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
+import { type AlertsService, enqueueHandoffAlert } from '../alerts/alerts.service';
 import { releaseExpiredBookingHolds } from '../bookings/bookingHolds';
 import type { RoomsService } from '../rooms/rooms.service';
 import type { BargainInput, QuoteInput } from './quotes.schema';
@@ -58,6 +59,7 @@ export type BargainResponse =
 
 export interface QuotesServiceOptions {
   now?: () => Date;
+  alertsService?: AlertsService;
 }
 
 interface LockedQuoteRow {
@@ -121,21 +123,22 @@ export function createQuotesService(
         }
 
         const callerName = input.name;
-        const handoff = await prisma.$transaction(async (tx) => {
+        const details = `Group booking request: ${String(input.rooms)} ${roomType.name} room(s) from ${input.date} for ${String(input.nights)} night(s), ${String(input.guests)} guest(s).`;
+        const { handoff, alertId } = await prisma.$transaction(async (tx) => {
           const guest = await tx.guest.upsert({
             where: { hotelId_phone: { hotelId: hotel.id, phone: normalizedPhone } },
             update: { name: callerName },
             create: { hotelId: hotel.id, name: callerName, phone: normalizedPhone },
           });
 
-          return tx.handoff.create({
+          const createdHandoff = await tx.handoff.create({
             data: {
               hotelId: hotel.id,
               guestId: guest.id,
               category: 'group_booking',
               priority: 'HIGH',
               status: 'OPEN',
-              details: `Group booking request: ${String(input.rooms)} ${roomType.name} room(s) from ${input.date} for ${String(input.nights)} night(s), ${String(input.guests)} guest(s).`,
+              details,
               callerName,
               callerPhone: normalizedPhone,
               metadata: {
@@ -147,7 +150,26 @@ export function createQuotesService(
               },
             },
           });
+
+          const createdAlertId = await enqueueHandoffAlert(
+            tx,
+            {
+              hotelId: hotel.id,
+              hotelName: hotel.name,
+              recipientEmail: hotel.alertEmail,
+              handoffId: createdHandoff.id,
+              category: 'group_booking',
+              priority: 'HIGH',
+              details,
+              callerPhone: normalizedPhone,
+            },
+            now,
+          );
+
+          return { handoff: createdHandoff, alertId: createdAlertId };
         }, DEFAULT_TX_OPTIONS);
+
+        options.alertsService?.dispatchAlertsBestEffort([alertId]);
 
         return {
           handoff: true,
@@ -162,7 +184,8 @@ export function createQuotesService(
       }
 
       // Lazy release ensures expired holds free rooms even after server sleep.
-      await releaseExpiredBookingHolds(prisma, hotel.id, now);
+      const releaseResult = await releaseExpiredBookingHolds(prisma, hotel.id, now);
+      options.alertsService?.dispatchAlertsBestEffort(releaseResult.createdAlertIds);
 
       const availability = await roomsService.evaluateStayAvailability(
         hotel.id,

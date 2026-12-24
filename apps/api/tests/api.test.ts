@@ -5,6 +5,12 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { loadDotEnvFiles, loadEnv } from '../src/config/env';
+import {
+  createResendEmailSender,
+  type EmailPayload,
+  type EmailSender,
+  type EmailSendResult,
+} from '../src/integrations/email/resend';
 import { hashApiKey } from '../src/lib/apiKey';
 import {
   formatUtcDateIso,
@@ -14,12 +20,13 @@ import {
 } from '../src/lib/dates';
 import { createLogger } from '../src/lib/logger';
 import { calculateStayTotals, paiseToRupees } from '../src/lib/money';
-import { maskPhone, normalizeIndianPhone } from '../src/lib/phone';
+import { maskPhone, maskPhonesInText, normalizeIndianPhone } from '../src/lib/phone';
 import {
   assertSeparateTestDatabaseUrl,
   createPrismaClient,
   wakePrismaClient,
 } from '../src/lib/prisma';
+import { type AlertsService, createAlertsService } from '../src/modules/alerts/alerts.service';
 import { releaseExpiredBookingHolds } from '../src/modules/bookings/bookingHolds';
 import { createBookingsService } from '../src/modules/bookings/bookings.service';
 
@@ -102,9 +109,12 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
     expect(normalizeIndianPhone('98765')).toBeNull();
 
     expect(maskPhone('9876543210')).toBe('******3210');
+    expect(maskPhonesInText('Please call +91 98765-43210 or 09123456789')).toBe(
+      'Please call ******3210 or ******6789',
+    );
   });
 
-  it('validates DATABASE_URL at startup without requiring legacy API_KEY or disk path', () => {
+  it('validates startup env including optional Resend and maintenance settings', () => {
     expect(() => loadEnv({ PORT: '3000' })).toThrow(/DATABASE_URL/);
 
     const config = loadEnv({
@@ -114,22 +124,155 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
       port: 3000,
       nodeEnv: 'development',
       databaseUrl: 'postgresql://user:pass@ep-test-pooler.ap-southeast-1.aws.neon.tech/neondb',
+      emailFrom: 'Hotel Receptionist <onboarding@resend.dev>',
+    });
+
+    const withAlerts = loadEnv({
+      DATABASE_URL: 'postgresql://user:pass@ep-test-pooler.ap-southeast-1.aws.neon.tech/neondb',
+      RESEND_API_KEY: 're_test_key',
+      EMAIL_FROM: 'Alerts <alerts@hotel.example>',
+      MAINTENANCE_SECRET: 'long-random-maintenance-secret',
+    });
+    expect(withAlerts.resendApiKey).toBe('re_test_key');
+    expect(withAlerts.emailFrom).toBe('Alerts <alerts@hotel.example>');
+    expect(withAlerts.maintenanceSecret).toBe('long-random-maintenance-secret');
+  });
+
+  it('never hits real Resend when NODE_ENV=test and formats Resend HTTP headers properly via fetchFn', async () => {
+    const blockedSender = createResendEmailSender({
+      apiKey: 're_real_looking_key',
+      from: 'Hotel <alerts@example.com>',
+      nodeEnv: 'test',
+    });
+    const blockedResult = await blockedSender.sendEmail({
+      to: 'staff@example.com',
+      subject: 'Test',
+      text: 'Test',
+      idempotencyKey: 'test-key-1',
+    });
+    expect(blockedResult).toEqual({
+      ok: false,
+      retryable: false,
+      error: 'Real Resend API calls are disabled when NODE_ENV=test',
+    });
+
+    const recordedRequests: Array<{ url: string; init: RequestInit }> = [];
+    const resolveInputUrl = (input: string | URL | Request): string => {
+      if (typeof input === 'string') return input;
+      if (input instanceof URL) return input.toString();
+      return input.url;
+    };
+    const mockFetch: typeof fetch = (input, init) => {
+      recordedRequests.push({
+        url: resolveInputUrl(input),
+        init: init ?? {},
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ id: 're_msg_123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    };
+
+    const mockedSender = createResendEmailSender({
+      apiKey: 're_test_token',
+      from: 'Hotel <alerts@example.com>',
+      nodeEnv: 'test',
+      fetchFn: mockFetch,
+    });
+    const okRes = await mockedSender.sendEmail({
+      to: 'desk@hotel.example',
+      subject: '[URGENT] Sample',
+      text: 'Check dashboard',
+      idempotencyKey: 'staff-alert-abc',
+    });
+    expect(okRes).toEqual({ ok: true, messageId: 're_msg_123' });
+    expect(recordedRequests).toHaveLength(1);
+    const firstReq = recordedRequests[0];
+    expect(firstReq?.url).toBe('https://api.resend.com/emails');
+    expect(firstReq?.init.headers).toMatchObject({
+      Authorization: 'Bearer re_test_token',
+      'User-Agent': 'hotel-receptionist-api/1.0',
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'staff-alert-abc',
+    });
+
+    const rateLimitedSender = createResendEmailSender({
+      apiKey: 're_test_token',
+      from: 'Hotel <alerts@example.com>',
+      nodeEnv: 'test',
+      fetchFn: () =>
+        Promise.resolve(
+          new Response(JSON.stringify({ name: 'rate_limit_exceeded', message: 'Slow down' }), {
+            status: 429,
+            headers: { 'Retry-After': '12' },
+          }),
+        ),
+    });
+    const limitedRes = await rateLimitedSender.sendEmail({
+      to: 'desk@hotel.example',
+      subject: 'Test',
+      text: 'Test',
+      idempotencyKey: 'staff-alert-rate',
+    });
+    expect(limitedRes).toMatchObject({
+      ok: false,
+      retryable: true,
+      retryAfterMs: 12_000,
+    });
+
+    const invalidPayloadSender = createResendEmailSender({
+      apiKey: 're_test_token',
+      from: 'Hotel <alerts@example.com>',
+      nodeEnv: 'test',
+      fetchFn: () =>
+        Promise.resolve(
+          new Response(JSON.stringify({ name: 'validation_error', message: 'Bad recipient' }), {
+            status: 422,
+          }),
+        ),
+    });
+    const invalidRes = await invalidPayloadSender.sendEmail({
+      to: 'bad',
+      subject: 'Test',
+      text: 'Test',
+      idempotencyKey: 'staff-alert-422',
+    });
+    expect(invalidRes).toMatchObject({
+      ok: false,
+      retryable: false,
     });
   });
 });
 
-describe('Step 4 HTTP API on Neon test branch', () => {
+describe('Step 4-6 HTTP API on Neon test branch', () => {
   const runSuffix = crypto.randomBytes(4).toString('hex');
   const hotelAKey = `step4-hotel-a-${runSuffix}`;
   const hotelBKey = `step4-hotel-b-${runSuffix}`;
+  const maintenanceSecret = `maint-secret-${runSuffix}`;
   const fixedNow = new Date('2026-12-23T12:00:00.000Z');
   let clockNow = fixedNow;
+  let capturedEmails: EmailPayload[] = [];
+  let emailBehavior: (payload: EmailPayload) => Promise<EmailSendResult> = () =>
+    Promise.resolve({
+      ok: true,
+      messageId: `mock-${crypto.randomUUID().slice(0, 8)}`,
+    });
 
   let prisma: ReturnType<typeof createPrismaClient> | undefined;
+  let alertsService: AlertsService | undefined;
   let app: ReturnType<typeof createApp> | undefined;
   let hotelAId = '';
   let hotelBId = '';
   let hotelADeluxeId = '';
+
+  const mockEmailSender: EmailSender = {
+    async sendEmail(payload) {
+      capturedEmails.push(payload);
+      return emailBehavior(payload);
+    },
+  };
 
   beforeAll(async () => {
     loadDotEnvFiles();
@@ -150,6 +293,7 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         timezone: 'Asia/Kolkata',
         checkInTime: '14:00',
         checkOutTime: '11:00',
+        alertEmail: `desk-a-${runSuffix}@sunrisetest.invalid`,
         apiKeyHash: hashApiKey(hotelAKey),
         taxEnabled: false,
         bookingHoldMinutes: 15,
@@ -165,6 +309,7 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         timezone: 'Asia/Kolkata',
         checkInTime: '13:00',
         checkOutTime: '10:00',
+        alertEmail: `desk-b-${runSuffix}@pinetest.invalid`,
         apiKeyHash: hashApiKey(hotelBKey),
         taxEnabled: true,
         taxLabel: 'Hotel Tax',
@@ -281,14 +426,25 @@ describe('Step 4 HTTP API on Neon test branch', () => {
       ],
     });
 
+    alertsService = createAlertsService(prisma, mockEmailSender, {
+      logger: createLogger(true),
+      now: () => clockNow,
+    });
+
     app = createApp({
       prisma,
       logger: createLogger(true),
       now: () => clockNow,
+      emailSender: mockEmailSender,
+      alertsService,
+      maintenanceSecret,
     });
   });
 
   afterAll(async () => {
+    if (alertsService) {
+      await alertsService.waitForIdle();
+    }
     if (prisma) {
       await prisma.hotel.deleteMany({
         where: { id: { in: [hotelAId, hotelBId].filter((id) => id.length > 0) } },
@@ -298,10 +454,10 @@ describe('Step 4 HTTP API on Neon test branch', () => {
   });
 
   function requireApp() {
-    if (!app || !prisma) {
+    if (!app || !prisma || !alertsService) {
       throw new Error('Test app was not initialized');
     }
-    return { app, prisma };
+    return { app, prisma, alertsService };
   }
 
   describe('Health, auth, routing, and tenant isolation', () => {
@@ -1490,6 +1646,412 @@ describe('Step 4 HTTP API on Neon test branch', () => {
       expect(prompt).toContain('room type');
       expect(prompt).toContain('hotel_faq');
       expect(prompt).toContain('112');
+    });
+  });
+
+  describe('Step 6: Staff email alerts (Resend HTTP API), retry/backoff, concurrency, isolation, and maintenance', () => {
+    it('saves StaffAlert in the same transaction, marks priority subjects, minimizes PII, and never fails/delays caller requests', async () => {
+      const { app: testApp, prisma: db, alertsService: alerts } = requireApp();
+      await alerts.waitForIdle();
+      capturedEmails = [];
+
+      // Hold email delivery behind an explicit gate so we prove deterministically
+      // that the caller's HTTP response never waits for Resend.
+      let releaseEmailSend: (() => void) | undefined;
+      let emailFinished = false;
+      const emailGate = new Promise<void>((resolve) => {
+        releaseEmailSend = resolve;
+      });
+      emailBehavior = async () => {
+        await emailGate;
+        emailFinished = true;
+        return { ok: false, retryable: true, error: '500 simulated resend outage' };
+      };
+
+      try {
+        const handoffRes = await request(testApp)
+          .post('/handoff')
+          .set('x-api-key', hotelAKey)
+          .send({
+            category: 'emergency',
+            details: 'Guest fainted in room 302, call +91 98123 45678',
+            name: 'Priya Nair',
+            phone: '9812345678',
+            room_no: '302',
+          });
+
+        expect(handoffRes.status).toBe(200);
+        expect(handoffRes.body).toMatchObject({ saved: true, priority: 'URGENT' });
+        // HTTP response returned BEFORE the email gate was even released.
+        expect(emailFinished).toBe(false);
+
+        const handoffId = (handoffRes.body as { handoff_id: string }).handoff_id;
+        // StaffAlert row is already saved in DB immediately when HTTP returns.
+        const immediateAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { handoffId },
+        });
+        expect(immediateAlert.hotelId).toBe(hotelAId);
+        expect(immediateAlert.subject).toMatch(/^\[URGENT\] /);
+        expect(immediateAlert.recipientEmail).toBe(`desk-a-${runSuffix}@sunrisetest.invalid`);
+        expect(immediateAlert.bodyText).toContain('******5678');
+        expect(immediateAlert.bodyText).not.toContain('9812345678');
+        expect(immediateAlert.bodyText).not.toContain('98123 45678');
+        expect(immediateAlert.bodyText).not.toContain('Priya Nair');
+
+        releaseEmailSend?.();
+        await alerts.waitForIdle();
+        expect(emailFinished).toBe(true);
+        const failedAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { id: immediateAlert.id },
+        });
+        expect(failedAlert.status).toBe('FAILED');
+        expect(failedAlert.attempts).toBe(1);
+        expect(failedAlert.nextAttemptAt.getTime()).toBeGreaterThan(clockNow.getTime());
+
+        // Verify service requests also save StaffAlerts with [HIGH PRIORITY] for complaints and isolate by hotel.
+        emailBehavior = () =>
+          Promise.resolve({
+            ok: true,
+            messageId: `ok-${crypto.randomUUID().slice(0, 6)}`,
+          });
+
+        const complaintRes = await request(testApp)
+          .post('/requests/complaint')
+          .set('x-api-key', hotelBKey)
+          .send({
+            details: 'Water heater not working',
+            room_no: '12',
+            phone: '9822334455',
+          });
+        expect(complaintRes.status).toBe(200);
+        const complaintId = (complaintRes.body as { request_id: string }).request_id;
+        const complaintAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { serviceRequestId: complaintId },
+        });
+        expect(complaintAlert.hotelId).toBe(hotelBId);
+        expect(complaintAlert.subject).toMatch(/^\[HIGH PRIORITY\] /);
+        expect(complaintAlert.recipientEmail).toBe(`desk-b-${runSuffix}@pinetest.invalid`);
+
+        await alerts.waitForIdle();
+        const sentComplaintAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { id: complaintAlert.id },
+        });
+        expect(sentComplaintAlert.status).toBe('SENT');
+        expect(capturedEmails.some((e) => e.to === `desk-b-${runSuffix}@pinetest.invalid`)).toBe(
+          true,
+        );
+        expect(
+          capturedEmails.some(
+            (e) =>
+              e.to === `desk-a-${runSuffix}@sunrisetest.invalid` && e.subject.includes('Complaint'),
+          ),
+        ).toBe(false);
+      } finally {
+        releaseEmailSend?.();
+        emailBehavior = () =>
+          Promise.resolve({
+            ok: true,
+            messageId: `mock-${crypto.randomUUID().slice(0, 8)}`,
+          });
+        await alerts.waitForIdle();
+        clockNow = fixedNow;
+      }
+    });
+
+    it('retries failed alerts with exponential backoff up to maxAttempts and prevents duplicate emails under concurrent processes', async () => {
+      const { prisma: db, alertsService: alerts } = requireApp();
+      await alerts.waitForIdle();
+
+      const retryStart = new Date('2027-04-01T10:00:00.000Z');
+      clockNow = retryStart;
+      capturedEmails = [];
+
+      // Create an isolated hotel for retry/backoff testing (with alertEmail configured).
+      const isolatedKey = `retry-hotel-${runSuffix}`;
+      const [retryHotel, noEmailHotel] = await Promise.all([
+        db.hotel.create({
+          data: {
+            slug: `retry-hotel-${runSuffix}`,
+            name: 'Retry Isolation Hotel',
+            city: 'Jaipur',
+            checkInTime: '14:00',
+            checkOutTime: '11:00',
+            alertEmail: `retry-${runSuffix}@hoteltest.invalid`,
+            apiKeyHash: hashApiKey(isolatedKey),
+          },
+        }),
+        db.hotel.create({
+          data: {
+            slug: `no-email-${runSuffix}`,
+            name: 'No Email Hotel',
+            city: 'Goa',
+            checkInTime: '14:00',
+            checkOutTime: '11:00',
+            alertEmail: null,
+            apiKeyHash: hashApiKey(`no-email-${runSuffix}`),
+          },
+        }),
+      ]);
+
+      try {
+        // Test A: Permanent failure exhausts maxAttempts = 5 with exponential backoff (1m, 4m, 16m, 60m).
+        const [handoff, noEmailHandoff, concHandoff] = await Promise.all([
+          db.handoff.create({
+            data: {
+              hotelId: retryHotel.id,
+              category: 'taxi',
+              priority: 'NORMAL',
+              status: 'OPEN',
+              details: 'Need cab to station',
+            },
+          }),
+          db.handoff.create({
+            data: {
+              hotelId: noEmailHotel.id,
+              category: 'other',
+              priority: 'NORMAL',
+              status: 'OPEN',
+              details: 'No email test',
+            },
+          }),
+          db.handoff.create({
+            data: {
+              hotelId: retryHotel.id,
+              category: 'complaint',
+              priority: 'HIGH',
+              status: 'OPEN',
+              details: 'Concurrency dedup test',
+            },
+          }),
+        ]);
+
+        const alert = await db.staffAlert.create({
+          data: {
+            hotelId: retryHotel.id,
+            handoffId: handoff.id,
+            recipientEmail: retryHotel.alertEmail,
+            priority: 'NORMAL',
+            status: 'PENDING',
+            subject: '[Action Needed] Retry Isolation Hotel - Taxi',
+            bodyText: 'Summary: Need cab to station',
+            maxAttempts: 5,
+            nextAttemptAt: retryStart,
+          },
+        });
+
+        emailBehavior = () =>
+          Promise.resolve({ ok: false, retryable: true, error: '503 temporary error' });
+
+        // Attempt 1 (t=0m -> nextAttemptAt at t+1m).
+        const r1 = await alerts.processPendingAlerts({ now: retryStart, hotelId: retryHotel.id });
+        expect(r1.failed).toBe(1);
+
+        // Before backoff window (+30s): not due yet.
+        const tooEarly = await alerts.processPendingAlerts({
+          now: new Date(retryStart.getTime() + 30_000),
+          hotelId: retryHotel.id,
+        });
+        expect(tooEarly.claimed).toBe(0);
+
+        // Attempt 2 (+1m -> next +4m = +5m), Attempt 3 (+5m -> next +16m = +21m),
+        // Attempt 4 (+21m -> next +60m = +81m), Attempt 5 (+81m -> exhausted).
+        await alerts.processPendingAlerts({
+          now: new Date(retryStart.getTime() + 60_000),
+          hotelId: retryHotel.id,
+        });
+        await alerts.processPendingAlerts({
+          now: new Date(retryStart.getTime() + 5 * 60_000),
+          hotelId: retryHotel.id,
+        });
+        await alerts.processPendingAlerts({
+          now: new Date(retryStart.getTime() + 21 * 60_000),
+          hotelId: retryHotel.id,
+        });
+        await alerts.processPendingAlerts({
+          now: new Date(retryStart.getTime() + 81 * 60_000),
+          hotelId: retryHotel.id,
+        });
+
+        const exhaustedAlert = await db.staffAlert.findUniqueOrThrow({ where: { id: alert.id } });
+        expect(exhaustedAlert.attempts).toBe(5);
+        expect(exhaustedAlert.status).toBe('FAILED');
+
+        // Attempt 6 well in the future must NOT run because maxAttempts=5 was reached.
+        const afterLimit = await alerts.processPendingAlerts({
+          now: new Date(retryStart.getTime() + 10 * 60 * 60_000),
+          hotelId: retryHotel.id,
+        });
+        expect(afterLimit.claimed).toBe(0);
+
+        // Missing alertEmail hotel creates SKIPPED alert and does not fail.
+        const noEmailAlert = await db.staffAlert.create({
+          data: {
+            hotelId: noEmailHotel.id,
+            handoffId: noEmailHandoff.id,
+            recipientEmail: null,
+            priority: 'NORMAL',
+            status: 'PENDING',
+            subject: '[Action Needed] No Email Hotel - Other',
+            bodyText: 'Summary: No email test',
+            nextAttemptAt: retryStart,
+          },
+        });
+        const skipSummary = await alerts.processPendingAlerts({
+          now: retryStart,
+          hotelId: noEmailHotel.id,
+        });
+        expect(skipSummary.skipped).toBe(1);
+        const skippedRow = await db.staffAlert.findUniqueOrThrow({
+          where: { id: noEmailAlert.id },
+        });
+        expect(skippedRow.status).toBe('SKIPPED');
+
+        // Test B: Two concurrent worker processes running at the exact same time must send ONLY ONE email.
+        capturedEmails = [];
+        let deliverCount = 0;
+        const slowConcurrentSender: EmailSender = {
+          async sendEmail(payload) {
+            deliverCount += 1;
+            capturedEmails.push(payload);
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            return { ok: true, messageId: `msg-${String(deliverCount)}` };
+          },
+        };
+
+        const workerA = createAlertsService(db, slowConcurrentSender, {
+          logger: createLogger(true),
+          now: () => retryStart,
+        });
+        const workerB = createAlertsService(db, slowConcurrentSender, {
+          logger: createLogger(true),
+          now: () => retryStart,
+        });
+
+        const concAlert = await db.staffAlert.create({
+          data: {
+            hotelId: retryHotel.id,
+            handoffId: concHandoff.id,
+            recipientEmail: retryHotel.alertEmail,
+            priority: 'HIGH',
+            status: 'PENDING',
+            subject: `[HIGH PRIORITY] Retry Isolation Hotel - Complaint (${runSuffix})`,
+            bodyText: 'Summary: Concurrency dedup test',
+            nextAttemptAt: retryStart,
+          },
+        });
+
+        const [sumA, sumB] = await Promise.all([
+          workerA.processPendingAlerts({ now: retryStart, hotelId: retryHotel.id }),
+          workerB.processPendingAlerts({ now: retryStart, hotelId: retryHotel.id }),
+        ]);
+
+        const matchingEmails = capturedEmails.filter(
+          (e) => e.idempotencyKey === `staff-alert-${concAlert.id}`,
+        );
+        expect(matchingEmails).toHaveLength(1);
+        expect(sumA.sent + sumB.sent).toBe(1);
+
+        const finalConcAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { id: concAlert.id },
+        });
+        expect(finalConcAlert.status).toBe('SENT');
+        expect(finalConcAlert.attempts).toBe(1);
+      } finally {
+        emailBehavior = () =>
+          Promise.resolve({
+            ok: true,
+            messageId: `mock-${crypto.randomUUID().slice(0, 8)}`,
+          });
+        clockNow = fixedNow;
+        await db.hotel.deleteMany({ where: { id: { in: [retryHotel.id, noEmailHotel.id] } } });
+      }
+    });
+
+    it('protects POST /internal/maintenance and runs expired-hold release plus alert delivery', async () => {
+      const { app: testApp, prisma: db, alertsService: alerts } = requireApp();
+      await alerts.waitForIdle();
+      capturedEmails = [];
+
+      // Unconfigured secret returns 503.
+      const unconfiguredApp = createApp({
+        prisma: db,
+        logger: createLogger(true),
+        now: () => clockNow,
+        emailSender: mockEmailSender,
+      });
+      const res503 = await request(unconfiguredApp).post('/internal/maintenance').send({});
+      expect(res503.status).toBe(503);
+
+      // Missing secret, wrong secret, or hotel x-api-key must return 401.
+      const missingAuth = await request(testApp).post('/internal/maintenance').send({});
+      expect(missingAuth.status).toBe(401);
+
+      const hotelKeyAuth = await request(testApp)
+        .post('/internal/maintenance')
+        .set('x-api-key', hotelAKey)
+        .send({});
+      expect(hotelKeyAuth.status).toBe(401);
+
+      const wrongSecret = await request(testApp)
+        .post('/internal/maintenance')
+        .set('x-maintenance-secret', 'wrong-secret')
+        .send({});
+      expect(wrongSecret.status).toBe(401);
+
+      try {
+        // Create a booking hold on Hotel A (15 min) that will expire while server is "asleep".
+        const qRes = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'deluxe', date: '2027-04-10', nights: 1, guests: 2, rooms: 1 });
+        const bRes = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (qRes.body as { quote_id: string }).quote_id,
+            name: 'Cron Hold Guest',
+            phone: '9866112233',
+          });
+        const heldRef = (bRes.body as { booking_ref: string }).booking_ref;
+
+        // Advance clock past hold expiry and call protected maintenance endpoint.
+        clockNow = new Date(fixedNow.getTime() + 25 * 60_000);
+        const maintRes = await request(testApp)
+          .post('/internal/maintenance')
+          .set('x-maintenance-secret', maintenanceSecret)
+          .send({});
+
+        expect(maintRes.status).toBe(200);
+        expect(maintRes.body).toMatchObject({
+          ok: true,
+          holds_released: 1,
+        });
+        expect((maintRes.body as { hotels_checked: number }).hotels_checked).toBeGreaterThanOrEqual(
+          2,
+        );
+        expect((maintRes.body as { alerts: { sent: number } }).alerts.sent).toBeGreaterThanOrEqual(
+          1,
+        );
+
+        const expiredBooking = await db.booking.findUniqueOrThrow({
+          where: { bookingRef: heldRef },
+        });
+        expect(expiredBooking.status).toBe('EXPIRED');
+
+        const expiredHandoff = await db.handoff.findFirstOrThrow({
+          where: { bookingId: expiredBooking.id, category: 'expired_hold' },
+        });
+        const expiredAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { handoffId: expiredHandoff.id },
+        });
+        expect(expiredAlert.status).toBe('SENT');
+        expect(expiredAlert.recipientEmail).toBe(`desk-a-${runSuffix}@sunrisetest.invalid`);
+        expect(expiredAlert.bodyText).toContain('******2233');
+        expect(expiredAlert.bodyText).not.toContain('9866112233');
+      } finally {
+        clockNow = fixedNow;
+        await alerts.waitForIdle();
+      }
     });
   });
 });

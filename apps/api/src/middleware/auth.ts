@@ -12,6 +12,7 @@ export type AuthenticatedHotel = Pick<
   | 'timezone'
   | 'checkInTime'
   | 'checkOutTime'
+  | 'alertEmail'
   | 'taxEnabled'
   | 'taxLabel'
   | 'taxRateBps'
@@ -50,6 +51,7 @@ export function createHotelAuthMiddleware(prisma: PrismaClient): RequestHandler 
         timezone: true,
         checkInTime: true,
         checkOutTime: true,
+        alertEmail: true,
         apiKeyHash: true,
         taxEnabled: true,
         taxLabel: true,
@@ -72,6 +74,7 @@ export function createHotelAuthMiddleware(prisma: PrismaClient): RequestHandler 
       timezone: hotel.timezone,
       checkInTime: hotel.checkInTime,
       checkOutTime: hotel.checkOutTime,
+      alertEmail: hotel.alertEmail,
       taxEnabled: hotel.taxEnabled,
       taxLabel: hotel.taxLabel,
       taxRateBps: hotel.taxRateBps,

@@ -1,0 +1,28 @@
+name: Scheduled Maintenance (Holds & Staff Alerts)
+
+on:
+  schedule:
+    # Odd minutes avoid top-of-hour GitHub Actions queue spikes.
+    # Every 30 minutes stays within GitHub Free's 2,000 private-repo minutes/month.
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+jobs:
+  run-maintenance:
+    runs-on: ubuntu-latest
+    if: ${{ vars.API_BASE_URL != '' }}
+    steps:
+      - name: Trigger API maintenance endpoint
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          MAINTENANCE_SECRET: ${{ secrets.MAINTENANCE_SECRET }}
+        run: |
+          if [ -z "$MAINTENANCE_SECRET" ]; then
+            echo "MAINTENANCE_SECRET is not set"
+            exit 1
+          fi
+          curl --fail --show-error --silent \
+            --max-time 55 \
+            -X POST "${API_BASE_URL%/}/internal/maintenance" \
+            -H "x-maintenance-secret: ${MAINTENANCE_SECRET}" \
+            -H "Content-Type: application/json"

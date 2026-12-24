@@ -1,15 +1,29 @@
 import { createApp } from './app';
 import { loadEnv } from './config/env';
+import { createResendEmailSender } from './integrations/email/resend';
 import { createLogger } from './lib/logger';
 import { createPrismaClient } from './lib/prisma';
+import { createAlertsService } from './modules/alerts/alerts.service';
 
 const config = loadEnv();
 const logger = createLogger(config.nodeEnv === 'test');
 const prisma = createPrismaClient(config.databaseUrl);
 
+const emailSender = createResendEmailSender({
+  ...(config.resendApiKey ? { apiKey: config.resendApiKey } : {}),
+  from: config.emailFrom,
+  nodeEnv: config.nodeEnv,
+});
+
+const alertsService = createAlertsService(prisma, emailSender, { logger });
+
 const app = createApp({
   prisma,
   logger,
+  emailSender,
+  alertsService,
+  nodeEnv: config.nodeEnv,
+  ...(config.maintenanceSecret ? { maintenanceSecret: config.maintenanceSecret } : {}),
 });
 
 const server = app.listen(config.port, () => {
@@ -22,9 +36,14 @@ const server = app.listen(config.port, () => {
 function shutdown(signal: string): void {
   logger.info('Shutting down server', { signal });
   server.close(() => {
-    void prisma.$disconnect().finally(() => {
-      process.exit(0);
-    });
+    void alertsService
+      .waitForIdle()
+      .catch(() => undefined)
+      .finally(() => {
+        void prisma.$disconnect().finally(() => {
+          process.exit(0);
+        });
+      });
   });
 }
 
