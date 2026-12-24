@@ -101,9 +101,34 @@ export function withNeonPoolerParams(rawUrl: string): string {
 }
 
 export const DEFAULT_TX_OPTIONS = {
-  timeout: 15_000,
-  maxWait: 10_000,
+  timeout: 45_000,
+  maxWait: 20_000,
 } as const;
+
+export async function wakePrismaClient(prisma: PrismaClient, maxAttempts = 4): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+    }
+  }
+}
+
+export async function wakeDatabaseUrl(rawUrl: string, maxAttempts = 4): Promise<void> {
+  const client = new PrismaClient({
+    datasources: { db: { url: withNeonPoolerParams(rawUrl) } },
+  });
+  try {
+    await wakePrismaClient(client, maxAttempts);
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
 
 export function createPrismaClient(databaseUrl?: string): PrismaClient {
   loadDotEnvFiles();

@@ -1,9 +1,10 @@
-import { createPrismaClient } from '../src/lib/prisma';
+import { createPrismaClient, wakePrismaClient } from '../src/lib/prisma';
 import { seedSampleHotels } from './seedData';
 
 async function main(): Promise<void> {
   const prisma = createPrismaClient();
   try {
+    await wakePrismaClient(prisma);
     const result = await seedSampleHotels(prisma);
     console.log(
       JSON.stringify({

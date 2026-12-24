@@ -16,6 +16,7 @@ export type AuthenticatedHotel = Pick<
   | 'taxLabel'
   | 'taxRateBps'
   | 'taxInclusive'
+  | 'bookingHoldMinutes'
 >;
 
 export interface AuthenticatedRequest extends Request {
@@ -54,6 +55,7 @@ export function createHotelAuthMiddleware(prisma: PrismaClient): RequestHandler 
         taxLabel: true,
         taxRateBps: true,
         taxInclusive: true,
+        bookingHoldMinutes: true,
       },
     });
 
@@ -74,6 +76,7 @@ export function createHotelAuthMiddleware(prisma: PrismaClient): RequestHandler 
       taxLabel: hotel.taxLabel,
       taxRateBps: hotel.taxRateBps,
       taxInclusive: hotel.taxInclusive,
+      bookingHoldMinutes: hotel.bookingHoldMinutes,
     };
     next();
   });

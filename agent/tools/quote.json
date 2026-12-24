@@ -1,0 +1,57 @@
+{
+  "name": "quote",
+  "description": "Check date-wise room availability and get a price quote in INR. Collect room type, check-in date (YYYY-MM-DD), nights, guests, and rooms before calling. For more than 5 rooms, also collect name and 10-digit Indian phone.",
+  "pre_call_message": "Let me check room availability and rates for those dates.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "room": {
+        "type": "string",
+        "description": "Room type code requested by the caller, e.g. deluxe, suite, standard, or cottage."
+      },
+      "date": {
+        "type": "string",
+        "description": "Check-in date in YYYY-MM-DD format in the hotel's timezone."
+      },
+      "nights": {
+        "type": "integer",
+        "description": "Number of nights to stay (1 to 30)."
+      },
+      "guests": {
+        "type": "integer",
+        "description": "Total number of guests."
+      },
+      "rooms": {
+        "type": "integer",
+        "description": "Number of rooms requested (defaults to 1)."
+      },
+      "name": {
+        "type": "string",
+        "description": "Caller name (required if rooms > 5 for group handoff)."
+      },
+      "phone": {
+        "type": "string",
+        "description": "10-digit Indian mobile number (required if rooms > 5 for group handoff)."
+      }
+    },
+    "required": ["room", "date", "nights", "guests", "rooms"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/quote",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "room": "%(room)s",
+      "date": "%(date)s",
+      "nights": "%(nights)s",
+      "guests": "%(guests)s",
+      "rooms": "%(rooms)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s"
+    }
+  }
+}

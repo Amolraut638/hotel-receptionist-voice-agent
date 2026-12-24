@@ -1,0 +1,47 @@
+{
+  "name": "complaint",
+  "description": "Log a guest complaint or service issue as high priority for the duty manager.",
+  "pre_call_message": "I am noting your concern right away for our duty manager.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "details": {
+        "type": "string",
+        "description": "Detailed description of the issue or complaint."
+      },
+      "category": {
+        "type": "string",
+        "description": "Optional category such as noise, cleanliness, billing, ac, or staff."
+      },
+      "name": {
+        "type": "string",
+        "description": "Caller's name."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Caller's 10-digit Indian phone number."
+      },
+      "room_no": {
+        "type": "string",
+        "description": "Room number if applicable."
+      }
+    },
+    "required": ["details"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/requests/complaint",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "details": "%(details)s",
+      "category": "%(category)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s",
+      "room_no": "%(room_no)s"
+    }
+  }
+}

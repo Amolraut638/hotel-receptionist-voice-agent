@@ -9,30 +9,28 @@ Production-oriented cloud TypeScript/Express/Neon Postgres backend for an AI voi
 - **Staff Email Alerts** (Step 6): Resend HTTP API
 - **Staff Dashboard** (Step 8): Vercel (React)
 
-## Current Working Features (Step 4)
+## Current Working Features (Step 5)
 
-- Strict TypeScript + Express API (`apps/api`) backed entirely by Neon Postgres (zero server-disk storage; `requests.jsonl` removed)
+- Strict TypeScript + Express API (`apps/api`) backed entirely by Neon Postgres (zero server-disk storage)
 - `GET /health` database readiness check and per-hotel `x-api-key` authentication verified against `Hotel.apiKeyHash` (SHA-256)
-- `POST /quote`:
-  - Strict calendar & timezone (`Asia/Kolkata` / `hotel.timezone`) date validation (rejects invalid dates like `2026-02-31`, past dates, >365 days out, >30 nights)
-  - Date-wise inventory & rate lookup (`RoomDailyInventory` with `RoomType` defaults) across every night of the stay
-  - Group booking (`> maxGroupRooms`, default 5): requires caller `name` and Indian 10-digit `phone`, then persists a `HIGH` priority `group_booking` handoff in Postgres
-  - Per-hotel configurable tax calculation (`taxEnabled`, `taxLabel`, `taxRateBps`, `taxInclusive`) without invented GST rates
-- `POST /bargain`:
-  - Transactionally steps quote rate down toward date-wise floor without ever going below or exposing the floor price
-  - Enforces quote expiry (30 min TTL), max bargain rounds (5), and locks used/expired quotes
-- `POST /booking`:
-  - Transactional PostgreSQL row locking (`SELECT ... FOR UPDATE`) across `Quote`, `Guest`, and `RoomDailyInventory`
-  - Prevents overbooking under concurrent requests and blocks duplicate bookings (same `quote_id` or same guest on overlapping dates)
-  - Always returns a unique `booking_ref` (`BK-...`) with explicit `"NOT confirmed"` phrasing
-- `POST /handoff`:
-  - Persists handoffs directly to Neon Postgres with guest linking and priority classification (`URGENT` + `"dial 112"` for emergencies, `HIGH` for health/complaints/group bookings)
+- **Quotes, Bargaining & Bookings**:
+  - `POST /quote`: IST / hotel-timezone date validation, date-wise `RoomDailyInventory`, configurable hotel tax calculation, and mandatory contact capture for >5 room group-booking handoffs
+  - `POST /bargain`: transactional step-down toward date-wise floor rate (never exposed to AI, max 5 rounds, 30-min TTL)
+  - `POST /booking`: row-locked transactional booking request (`status: REQUESTED`, `BK-...`), private duplicate-stay handoff (without leaking existing booking refs), and configurable per-hotel hold expiry (`bookingHoldMinutes`) with atomic lazy release (`expired_hold` handoff on expiry)
+  - `POST /booking/lookup`, `/booking/change`, `/booking/cancel`: verified by `booking_ref` + `phone` with identical failure messages (no booking-existence leaks), DB + IP rate limiting on repeated verification attempts, and change/cancel logged strictly as `ServiceRequest` rows for staff without mutating the booking
+  - Staff-only `bookingsService.confirmBookingByStaff` (not exposed on voice routes; stops hold expiry when staff marks `CONFIRMED`)
+- **Guest Services, Complaints & Hotel FAQs**:
+  - `POST /requests/housekeeping`, `/requests/wakeup`, `/requests/restaurant`, `/requests/taxi`, `/requests/complaint` (`HIGH` priority for complaints)
+  - `POST /faq`: per-hotel `HotelFaq` + hotel/room facts lookup in Postgres; automatically hands off missing answers, `health` questions (`HIGH`), and emergencies (`URGENT` + dial `112`)
+  - `POST /handoff`: general and priority-classified escalation
+- **Voice Agent Prompt & Bolna Custom Functions**:
+  - Updated [agent/prompt.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/prompt.md) (room type before quoting, `"kal"`/relative date conversion in IST, strict verification and safety rules)
+  - 13 Bolna `custom_task` definitions under [agent/tools](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/tools)
 
-## Known Limits (To Be Built in Steps 5–9)
+## Known Limits (To Be Built in Steps 6–9)
 
-- Remaining receptionist tools (verified booking lookup/change/cancellation, housekeeping, wake-up call, restaurant table, taxi, FAQs) come in Step 5
-- Resend staff email notifications with priority and retry come in Step 6
-- Live Render deployment, Bolna tool schemas/webhooks, transcript checks, Vercel staff dashboard, masked phone log redaction, and GitHub Actions CI come in Steps 7–9
+- Resend staff email alerts with priority and retry come in Step 6
+- Live Render deployment, Bolna webhook & transcript checks, Vercel staff dashboard, masked phone log redaction, and GitHub Actions CI come in Steps 7–9
 
 ## Environment Variables
 

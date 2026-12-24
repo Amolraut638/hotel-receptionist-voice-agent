@@ -1,0 +1,37 @@
+{
+  "name": "hotel_faq",
+  "description": "Look up verified facts and FAQs for this hotel (check-in/out times, breakfast, restaurant timings, Wi-Fi, parking, room types, policies). Automatically creates a handoff if an answer is missing or involves health/emergencies.",
+  "pre_call_message": "Let me check our hotel information for that.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "question": {
+        "type": "string",
+        "description": "The caller's question in English or Hindi."
+      },
+      "name": {
+        "type": "string",
+        "description": "Caller name if known."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Caller 10-digit Indian phone number if known."
+      }
+    },
+    "required": ["question"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/faq",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "question": "%(question)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s"
+    }
+  }
+}

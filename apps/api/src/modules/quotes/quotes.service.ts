@@ -5,6 +5,7 @@ import { calculateStayTotals, paiseToRupees } from '../../lib/money';
 import { normalizeIndianPhone } from '../../lib/phone';
 import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
+import { releaseExpiredBookingHolds } from '../bookings/bookingHolds';
 import type { RoomsService } from '../rooms/rooms.service';
 import type { BargainInput, QuoteInput } from './quotes.schema';
 
@@ -159,6 +160,9 @@ export function createQuotesService(
       if (input.guests > roomType.maxGuests * input.rooms) {
         return { error: `Max ${String(roomType.maxGuests)} guests per room` };
       }
+
+      // Lazy release ensures expired holds free rooms even after server sleep.
+      await releaseExpiredBookingHolds(prisma, hotel.id, now);
 
       const availability = await roomsService.evaluateStayAvailability(
         hotel.id,

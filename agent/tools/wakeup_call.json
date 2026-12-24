@@ -1,0 +1,52 @@
+{
+  "name": "wakeup_call",
+  "description": "Schedule a wake-up call request for a guest. Requires wake_time and at least room_no or phone.",
+  "pre_call_message": "Noting your wake-up call request for the front desk.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "wake_time": {
+        "type": "string",
+        "description": "Requested wake-up time, e.g. 06:30 AM."
+      },
+      "date": {
+        "type": "string",
+        "description": "Optional date in YYYY-MM-DD format (defaults to today in hotel timezone)."
+      },
+      "room_no": {
+        "type": "string",
+        "description": "Guest's room number."
+      },
+      "name": {
+        "type": "string",
+        "description": "Guest's name."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Guest's 10-digit Indian phone number."
+      },
+      "details": {
+        "type": "string",
+        "description": "Any extra notes for the wake-up call."
+      }
+    },
+    "required": ["wake_time"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/requests/wakeup",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "wake_time": "%(wake_time)s",
+      "date": "%(date)s",
+      "room_no": "%(room_no)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s",
+      "details": "%(details)s"
+    }
+  }
+}

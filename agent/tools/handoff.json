@@ -1,0 +1,47 @@
+{
+  "name": "handoff",
+  "description": "Escalate any request not handled by other tools (early check-in, late check-out, wedding/events, lost item, guest message, health question, emergency) to hotel staff. For emergencies, instruct the caller to dial 112 immediately first.",
+  "pre_call_message": "Passing your details to our hotel team now.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "category": {
+        "type": "string",
+        "description": "Category such as emergency, health, early_checkin, late_checkout, wedding, lost_item, guest_message, or general."
+      },
+      "details": {
+        "type": "string",
+        "description": "Complete summary of what the caller asked for."
+      },
+      "name": {
+        "type": "string",
+        "description": "Caller's name."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Caller's 10-digit Indian phone number."
+      },
+      "room_no": {
+        "type": "string",
+        "description": "Room number if applicable."
+      }
+    },
+    "required": ["category", "details"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/handoff",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "category": "%(category)s",
+      "details": "%(details)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s",
+      "room_no": "%(room_no)s"
+    }
+  }
+}

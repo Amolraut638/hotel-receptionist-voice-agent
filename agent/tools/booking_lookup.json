@@ -1,0 +1,32 @@
+{
+  "name": "booking_lookup",
+  "description": "Look up an existing booking request ONLY after collecting BOTH booking_ref and the guest's 10-digit phone number. Never reveal whether a booking exists if verification fails.",
+  "pre_call_message": "Let me verify your booking details.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "booking_ref": {
+        "type": "string",
+        "description": "The booking reference ID, e.g. BK-A1B2C3D4."
+      },
+      "phone": {
+        "type": "string",
+        "description": "The 10-digit Indian phone number associated with the booking."
+      }
+    },
+    "required": ["booking_ref", "phone"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/booking/lookup",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "booking_ref": "%(booking_ref)s",
+      "phone": "%(phone)s"
+    }
+  }
+}

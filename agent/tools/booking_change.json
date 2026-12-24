@@ -1,0 +1,52 @@
+{
+  "name": "booking_change",
+  "description": "Log a staff request to change dates, nights, or rooms on an existing booking. Requires BOTH booking_ref and 10-digit phone. Does not confirm or directly alter the booking.",
+  "pre_call_message": "Let me verify your booking and log the change request for our team.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "booking_ref": {
+        "type": "string",
+        "description": "The booking reference ID."
+      },
+      "phone": {
+        "type": "string",
+        "description": "The 10-digit Indian phone number associated with the booking."
+      },
+      "details": {
+        "type": "string",
+        "description": "Clear description of the requested booking modification."
+      },
+      "requested_check_in_date": {
+        "type": "string",
+        "description": "Optional new check-in date in YYYY-MM-DD format."
+      },
+      "requested_nights": {
+        "type": "integer",
+        "description": "Optional new number of nights."
+      },
+      "requested_rooms": {
+        "type": "integer",
+        "description": "Optional new number of rooms."
+      }
+    },
+    "required": ["booking_ref", "phone", "details"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/booking/change",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "booking_ref": "%(booking_ref)s",
+      "phone": "%(phone)s",
+      "details": "%(details)s",
+      "requested_check_in_date": "%(requested_check_in_date)s",
+      "requested_nights": "%(requested_nights)s",
+      "requested_rooms": "%(requested_rooms)s"
+    }
+  }
+}

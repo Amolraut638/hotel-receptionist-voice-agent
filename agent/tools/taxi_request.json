@@ -1,0 +1,67 @@
+{
+  "name": "taxi_request",
+  "description": "Log a taxi, airport transfer, or cab request for a guest. Requires pickup_time, destination, name, and 10-digit phone.",
+  "pre_call_message": "Passing your taxi request to our travel desk.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "pickup_time": {
+        "type": "string",
+        "description": "Pickup time, e.g. 09:00 AM."
+      },
+      "destination": {
+        "type": "string",
+        "description": "Drop-off destination (e.g. airport, railway station, city center)."
+      },
+      "date": {
+        "type": "string",
+        "description": "Optional pickup date in YYYY-MM-DD format (defaults to today)."
+      },
+      "pickup_location": {
+        "type": "string",
+        "description": "Pickup point (defaults to Hotel lobby)."
+      },
+      "passengers": {
+        "type": "integer",
+        "description": "Number of passengers."
+      },
+      "name": {
+        "type": "string",
+        "description": "Guest's name."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Guest's 10-digit Indian phone number."
+      },
+      "room_no": {
+        "type": "string",
+        "description": "Optional room number."
+      },
+      "details": {
+        "type": "string",
+        "description": "Optional flight/train number or vehicle preference."
+      }
+    },
+    "required": ["pickup_time", "destination", "name", "phone"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/requests/taxi",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "pickup_time": "%(pickup_time)s",
+      "destination": "%(destination)s",
+      "date": "%(date)s",
+      "pickup_location": "%(pickup_location)s",
+      "passengers": "%(passengers)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s",
+      "room_no": "%(room_no)s",
+      "details": "%(details)s"
+    }
+  }
+}

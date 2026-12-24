@@ -16,10 +16,29 @@ enum QuoteStatus {
 
 enum BookingStatus {
   REQUESTED
+  CONFIRMED
   CHANGE_REQUESTED
   CANCELLATION_REQUESTED
   CANCELLED
+  EXPIRED
   STAFF_REVIEW
+}
+
+enum ServiceRequestType {
+  BOOKING_CHANGE
+  BOOKING_CANCELLATION
+  HOUSEKEEPING
+  WAKE_UP_CALL
+  RESTAURANT_RESERVATION
+  TAXI
+  COMPLAINT
+}
+
+enum ServiceRequestStatus {
+  OPEN
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
 }
 
 enum HandoffPriority {
@@ -47,18 +66,22 @@ model Hotel {
   alertEmail   String?
   taxEnabled   Boolean  @default(false)
   taxLabel     String?
-  taxRateBps   Int?
-  taxInclusive Boolean  @default(false)
-  isActive     Boolean  @default(true)
+  taxRateBps         Int?
+  taxInclusive       Boolean  @default(false)
+  bookingHoldMinutes Int      @default(30)
+  isActive           Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  roomTypes      RoomType[]
-  dailyInventory RoomDailyInventory[]
-  guests         Guest[]
-  quotes         Quote[]
-  bookings       Booking[]
-  handoffs       Handoff[]
+  roomTypes            RoomType[]
+  dailyInventory       RoomDailyInventory[]
+  guests               Guest[]
+  quotes               Quote[]
+  bookings             Booking[]
+  handoffs             Handoff[]
+  faqs                 HotelFaq[]
+  serviceRequests      ServiceRequest[]
+  verificationAttempts VerificationAttempt[]
 }
 
 model RoomType {
@@ -116,9 +139,10 @@ model Guest {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  hotel    Hotel     @relation(fields: [hotelId], references: [id], onDelete: Cascade)
-  bookings Booking[]
-  handoffs Handoff[]
+  hotel           Hotel            @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  bookings        Booking[]
+  handoffs        Handoff[]
+  serviceRequests ServiceRequest[]
 
   @@unique([hotelId, phone])
   @@index([hotelId])
@@ -168,18 +192,24 @@ model Booking {
   taxPaise            Int           @default(0)
   totalAmountPaise    Int
   status              BookingStatus @default(REQUESTED)
+  holdExpiresAt       DateTime?
+  holdReleasedAt      DateTime?
+  confirmedAt         DateTime?
+  confirmedBy         String?
   notes               String?
   createdAt           DateTime      @default(now())
   updatedAt           DateTime      @updatedAt
 
-  hotel    Hotel     @relation(fields: [hotelId], references: [id], onDelete: Cascade)
-  guest    Guest     @relation(fields: [guestId], references: [id], onDelete: Restrict)
-  quote    Quote?    @relation(fields: [quoteId], references: [id], onDelete: SetNull)
-  roomType RoomType  @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
-  handoffs Handoff[]
+  hotel           Hotel            @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  guest           Guest            @relation(fields: [guestId], references: [id], onDelete: Restrict)
+  quote           Quote?           @relation(fields: [quoteId], references: [id], onDelete: SetNull)
+  roomType        RoomType         @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
+  handoffs        Handoff[]
+  serviceRequests ServiceRequest[]
 
   @@index([hotelId, bookingRef])
   @@index([hotelId, guestId])
+  @@index([hotelId, status, holdExpiresAt])
 }
 
 model Handoff {
@@ -203,4 +233,62 @@ model Handoff {
   booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
 
   @@index([hotelId, status, priority])
+}
+
+model HotelFaq {
+  id        String   @id @default(uuid()) @db.Uuid
+  hotelId   String   @db.Uuid
+  topic     String
+  keywords  String[] @default([])
+  question  String
+  answer    String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  hotel Hotel @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+
+  @@unique([hotelId, topic])
+  @@index([hotelId, isActive])
+}
+
+model ServiceRequest {
+  id           String               @id @default(uuid()) @db.Uuid
+  hotelId      String               @db.Uuid
+  guestId      String?              @db.Uuid
+  bookingId    String?              @db.Uuid
+  type         ServiceRequestType
+  priority     HandoffPriority      @default(NORMAL)
+  status       ServiceRequestStatus @default(OPEN)
+  details      String
+  callerName   String?
+  callerPhone  String?
+  roomNumber   String?
+  requestedFor String?
+  metadata     Json?
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  hotel   Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  guest   Guest?   @relation(fields: [guestId], references: [id], onDelete: SetNull)
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([hotelId, type, status])
+  @@index([hotelId, bookingId])
+}
+
+model VerificationAttempt {
+  id           String    @id @default(uuid()) @db.Uuid
+  hotelId      String    @db.Uuid
+  scopeKey     String
+  attemptCount Int       @default(0)
+  windowStart  DateTime
+  lockedUntil  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  hotel Hotel @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+
+  @@unique([hotelId, scopeKey])
+  @@index([hotelId, lockedUntil])
 }

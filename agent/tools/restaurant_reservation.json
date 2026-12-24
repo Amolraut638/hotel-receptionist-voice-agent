@@ -1,0 +1,57 @@
+{
+  "name": "restaurant_reservation",
+  "description": "Log a restaurant table reservation request. Requires date (YYYY-MM-DD), reservation_time, party_size, name, and 10-digit phone.",
+  "pre_call_message": "Noting your restaurant table request now.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "date": {
+        "type": "string",
+        "description": "Reservation date in YYYY-MM-DD format."
+      },
+      "reservation_time": {
+        "type": "string",
+        "description": "Desired dining time, e.g. 08:00 PM."
+      },
+      "party_size": {
+        "type": "integer",
+        "description": "Number of diners."
+      },
+      "name": {
+        "type": "string",
+        "description": "Guest's name."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Guest's 10-digit Indian phone number."
+      },
+      "room_no": {
+        "type": "string",
+        "description": "Optional room number if in-house guest."
+      },
+      "details": {
+        "type": "string",
+        "description": "Optional dietary or seating notes."
+      }
+    },
+    "required": ["date", "reservation_time", "party_size", "name", "phone"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/requests/restaurant",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "date": "%(date)s",
+      "reservation_time": "%(reservation_time)s",
+      "party_size": "%(party_size)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s",
+      "room_no": "%(room_no)s",
+      "details": "%(details)s"
+    }
+  }
+}

@@ -16,6 +16,7 @@ interface HotelSpec {
   checkInTime: string;
   checkOutTime: string;
   alertEmail: string;
+  bookingHoldMinutes: number;
   rawApiKey: string;
   rooms: Array<{
     code: string;
@@ -42,6 +43,12 @@ interface HotelSpec {
     category: string;
     details: string;
   };
+  faqs: Array<{
+    topic: string;
+    keywords: string[];
+    question: string;
+    answer: string;
+  }>;
 }
 
 export interface SeedResult {
@@ -77,6 +84,7 @@ function buildHotelSpecs(options: SampleHotelSeedInput): HotelSpec[] {
       checkInTime: '14:00',
       checkOutTime: '11:00',
       alertEmail: 'frontdesk-sample@sunriseresort.invalid',
+      bookingHoldMinutes: 30,
       rawApiKey: resolveApiKey(options.sunriseApiKey, 'SEED_SUNRISE_API_KEY'),
       rooms: [
         {
@@ -114,6 +122,28 @@ function buildHotelSpecs(options: SampleHotelSeedInput): HotelSpec[] {
         category: 'housekeeping',
         details: 'Extra pillows requested (sample)',
       },
+      faqs: [
+        {
+          topic: 'breakfast',
+          keywords: ['breakfast', 'nashta', 'morning meal', 'buffet'],
+          question: 'What are the breakfast timings and is breakfast included?',
+          answer:
+            'Breakfast at Sunrise Resort (Sample) is 8:00 AM to 10:30 AM and is included with rooms.',
+        },
+        {
+          topic: 'restaurant',
+          keywords: ['restaurant', 'dining', 'dinner', 'lunch', 'food', 'khana'],
+          question: 'What are the restaurant timings?',
+          answer: 'The Sunrise Resort (Sample) restaurant is open daily from 8:00 AM to 10:30 PM.',
+        },
+        {
+          topic: 'parking_wifi',
+          keywords: ['parking', 'wifi', 'wi-fi', 'internet', 'car'],
+          question: 'Do you have parking and Wi-Fi?',
+          answer:
+            'Free parking and complimentary Wi-Fi are available for all guests at Sunrise Resort (Sample).',
+        },
+      ],
     },
     {
       slug: 'himalayan-pine-lodge-sample',
@@ -122,6 +152,7 @@ function buildHotelSpecs(options: SampleHotelSeedInput): HotelSpec[] {
       checkInTime: '13:00',
       checkOutTime: '10:00',
       alertEmail: 'desk-sample@himalayanpinelodge.invalid',
+      bookingHoldMinutes: 45,
       rawApiKey: resolveApiKey(options.himalayanApiKey, 'SEED_HIMALAYAN_API_KEY'),
       rooms: [
         {
@@ -159,6 +190,21 @@ function buildHotelSpecs(options: SampleHotelSeedInput): HotelSpec[] {
         category: 'taxi',
         details: 'Airport pickup request (sample)',
       },
+      faqs: [
+        {
+          topic: 'breakfast',
+          keywords: ['breakfast', 'nashta', 'morning meal'],
+          question: 'What are the breakfast timings?',
+          answer: 'Breakfast at Himalayan Pine Lodge (Sample) is served 7:30 AM to 10:00 AM.',
+        },
+        {
+          topic: 'heating_wifi',
+          keywords: ['heater', 'heating', 'wifi', 'wi-fi', 'parking'],
+          question: 'Is room heating, Wi-Fi, or parking available?',
+          answer:
+            'Complimentary Wi-Fi, on-site parking, and room heaters on request are available at Himalayan Pine Lodge (Sample).',
+        },
+      ],
     },
   ];
 }
@@ -177,6 +223,7 @@ async function seedSingleHotel(
       checkInTime: spec.checkInTime,
       checkOutTime: spec.checkOutTime,
       alertEmail: spec.alertEmail,
+      bookingHoldMinutes: spec.bookingHoldMinutes,
       apiKeyHash: hashApiKey(spec.rawApiKey),
     },
     create: {
@@ -186,6 +233,7 @@ async function seedSingleHotel(
       checkInTime: spec.checkInTime,
       checkOutTime: spec.checkOutTime,
       alertEmail: spec.alertEmail,
+      bookingHoldMinutes: spec.bookingHoldMinutes,
       apiKeyHash: hashApiKey(spec.rawApiKey),
       // Tax settings remain disabled/unconfigured until supplied by the hotel.
       taxEnabled: false,
@@ -291,6 +339,30 @@ async function seedSingleHotel(
           skipDuplicates: true,
         })
       : Promise.resolve(),
+    ...spec.faqs.map((faq) =>
+      prisma.hotelFaq.upsert({
+        where: {
+          hotelId_topic: {
+            hotelId: hotel.id,
+            topic: faq.topic,
+          },
+        },
+        update: {
+          keywords: faq.keywords,
+          question: faq.question,
+          answer: faq.answer,
+          isActive: true,
+        },
+        create: {
+          hotelId: hotel.id,
+          topic: faq.topic,
+          keywords: faq.keywords,
+          question: faq.question,
+          answer: faq.answer,
+          isActive: true,
+        },
+      }),
+    ),
   ]);
 
   const targetRoom = roomTypesByCode.get(spec.sampleBooking.roomCode);
@@ -342,6 +414,7 @@ async function seedSingleHotel(
       taxPaise: 0,
       totalAmountPaise: totalBeforeTaxPaise,
       status: 'REQUESTED',
+      holdExpiresAt: addUtcDays(baseDate, 7),
     },
   });
 

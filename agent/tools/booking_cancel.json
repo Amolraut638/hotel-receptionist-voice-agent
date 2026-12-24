@@ -1,0 +1,37 @@
+{
+  "name": "booking_cancel",
+  "description": "Log a staff cancellation request for an existing booking. Requires BOTH booking_ref and 10-digit phone. Does not immediately cancel or confirm cancellation.",
+  "pre_call_message": "Let me verify your booking and note your cancellation request for our team.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "booking_ref": {
+        "type": "string",
+        "description": "The booking reference ID."
+      },
+      "phone": {
+        "type": "string",
+        "description": "The 10-digit Indian phone number associated with the booking."
+      },
+      "reason": {
+        "type": "string",
+        "description": "Reason for cancellation if provided by the caller."
+      }
+    },
+    "required": ["booking_ref", "phone"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/booking/cancel",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "booking_ref": "%(booking_ref)s",
+      "phone": "%(phone)s",
+      "reason": "%(reason)s"
+    }
+  }
+}

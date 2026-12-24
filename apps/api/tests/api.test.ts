@@ -15,7 +15,13 @@ import {
 import { createLogger } from '../src/lib/logger';
 import { calculateStayTotals, paiseToRupees } from '../src/lib/money';
 import { maskPhone, normalizeIndianPhone } from '../src/lib/phone';
-import { assertSeparateTestDatabaseUrl, createPrismaClient } from '../src/lib/prisma';
+import {
+  assertSeparateTestDatabaseUrl,
+  createPrismaClient,
+  wakePrismaClient,
+} from '../src/lib/prisma';
+import { releaseExpiredBookingHolds } from '../src/modules/bookings/bookingHolds';
+import { createBookingsService } from '../src/modules/bookings/bookings.service';
 
 describe('Unit helpers: dates, money/tax, phone, and env', () => {
   it('validates real calendar dates and IST boundaries without allowing past dates', () => {
@@ -134,7 +140,7 @@ describe('Step 4 HTTP API on Neon test branch', () => {
     );
 
     prisma = createPrismaClient(testDatabaseUrl);
-    await prisma.$connect();
+    await wakePrismaClient(prisma);
 
     const hotelA = await prisma.hotel.create({
       data: {
@@ -146,6 +152,7 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         checkOutTime: '11:00',
         apiKeyHash: hashApiKey(hotelAKey),
         taxEnabled: false,
+        bookingHoldMinutes: 15,
       },
     });
     hotelAId = hotelA.id;
@@ -163,6 +170,7 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         taxLabel: 'Hotel Tax',
         taxRateBps: 1200,
         taxInclusive: false,
+        bookingHoldMinutes: 45,
       },
     });
     hotelBId = hotelB.id;
@@ -247,6 +255,32 @@ describe('Step 4 HTTP API on Neon test branch', () => {
       ],
     });
 
+    await prisma.hotelFaq.createMany({
+      data: [
+        {
+          hotelId: hotelA.id,
+          topic: 'breakfast',
+          keywords: ['breakfast', 'nashta', 'buffet'],
+          question: 'When is breakfast served?',
+          answer: 'Breakfast at Hotel A is 8:00 AM to 10:30 AM.',
+        },
+        {
+          hotelId: hotelA.id,
+          topic: 'pool',
+          keywords: ['pool', 'swimming'],
+          question: 'Is there a swimming pool?',
+          answer: 'Yes, Hotel A has a pool open from 7:00 AM to 7:00 PM.',
+        },
+        {
+          hotelId: hotelB.id,
+          topic: 'breakfast',
+          keywords: ['breakfast', 'nashta'],
+          question: 'When is breakfast served?',
+          answer: 'Breakfast at Hotel B is 7:30 AM to 10:00 AM.',
+        },
+      ],
+    });
+
     app = createApp({
       prisma,
       logger: createLogger(true),
@@ -271,6 +305,17 @@ describe('Step 4 HTTP API on Neon test branch', () => {
   }
 
   describe('Health, auth, routing, and tenant isolation', () => {
+    it('runs API database tests exclusively against the isolated Neon test branch', () => {
+      const testUrl = assertSeparateTestDatabaseUrl(
+        process.env.TEST_DATABASE_URL,
+        process.env.DATABASE_URL,
+        process.env.DIRECT_URL,
+      );
+      expect(testUrl).toBe(process.env.TEST_DATABASE_URL);
+      expect(testUrl).not.toBe(process.env.DATABASE_URL);
+      expect(testUrl).not.toBe(process.env.DIRECT_URL);
+    });
+
     it('serves GET /health without auth and rejects missing/wrong API keys', async () => {
       const { app: testApp } = requireApp();
 
@@ -531,8 +576,8 @@ describe('Step 4 HTTP API on Neon test branch', () => {
     });
   });
 
-  describe('Bookings: persistence, no duplicates, no overbooking, and DB handoffs', () => {
-    it('creates a booking request in Postgres without disk files, blocks duplicates, and blocks post-booking bargain', async () => {
+  describe('Bookings: persistence, duplicate privacy, hold expiry, concurrency, and DB handoffs', () => {
+    it('creates a booking request without disk files, returns ref only on same-phone quote retry, and creates private handoff on duplicate stay', async () => {
       const { app: testApp, prisma: db } = requireApp();
 
       const quoteRes = await request(testApp)
@@ -554,6 +599,7 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         check_out_date: '2027-01-12',
         rate_per_night: 2800,
         total_amount: 5600,
+        booking_hold_minutes: 15,
       });
       const bookingRef = (book1.body as { booking_ref: string }).booking_ref;
       expect(bookingRef).toMatch(/^BK-[A-F0-9]{8}$/);
@@ -573,18 +619,31 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         error: 'Quote has already been used for a booking request',
       });
 
-      // Duplicate #1: retrying the same quote_id must not create a second booking or double-book inventory.
-      const duplicateQuoteBook = await request(testApp)
+      // Duplicate #1a: retrying the same quote_id with the SAME phone may return its own booking_ref.
+      const samePhoneRetry = await request(testApp)
         .post('/booking')
         .set('x-api-key', hotelAKey)
         .send({ quote_id, name: 'Kavita Rao', phone: '9811122334' });
-      expect(duplicateQuoteBook.body).toMatchObject({
+      expect(samePhoneRetry.body).toMatchObject({
         duplicate: true,
         saved: false,
         booking_ref: bookingRef,
       });
 
-      // Duplicate #2: a new quote for the same guest and overlapping dates must be rejected as duplicate.
+      // Duplicate #1b: retrying the same quote_id with a DIFFERENT phone must NOT leak booking_ref.
+      const differentPhoneRetry = await request(testApp)
+        .post('/booking')
+        .set('x-api-key', hotelAKey)
+        .send({ quote_id, name: 'Other Person', phone: '9811199999' });
+      expect(differentPhoneRetry.body).toMatchObject({
+        duplicate: true,
+        saved: false,
+      });
+      expect(differentPhoneRetry.body).not.toHaveProperty('booking_ref');
+      expect(JSON.stringify(differentPhoneRetry.body)).not.toContain(bookingRef);
+
+      // Duplicate #2: a different quote for the same phone on overlapping dates must NOT return booking_ref
+      // or any existing booking details; it must create a staff handoff and say the team will call back.
       const quote2Res = await request(testApp)
         .post('/quote')
         .set('x-api-key', hotelAKey)
@@ -595,11 +654,26 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         .post('/booking')
         .set('x-api-key', hotelAKey)
         .send({ quote_id: quote2Id, name: 'Kavita Rao', phone: '9811122334' });
+      expect(duplicateStayBook.status).toBe(200);
       expect(duplicateStayBook.body).toMatchObject({
         duplicate: true,
         saved: false,
-        booking_ref: bookingRef,
+        handoff: true,
       });
+      expect(duplicateStayBook.body).not.toHaveProperty('booking_ref');
+      expect(duplicateStayBook.body).not.toHaveProperty('check_in_date');
+      expect(duplicateStayBook.body).not.toHaveProperty('check_out_date');
+      expect(duplicateStayBook.body).not.toHaveProperty('room');
+      expect(duplicateStayBook.body).not.toHaveProperty('total_amount');
+      expect(JSON.stringify(duplicateStayBook.body)).not.toContain(bookingRef);
+      expect((duplicateStayBook.body as { say: string }).say).toContain('call you back');
+      expect((duplicateStayBook.body as { say: string }).say).toContain('NOT confirmed');
+
+      const dupHandoffId = (duplicateStayBook.body as { handoff_id: string }).handoff_id;
+      const dupHandoff = await db.handoff.findUniqueOrThrow({ where: { id: dupHandoffId } });
+      expect(dupHandoff.hotelId).toBe(hotelAId);
+      expect(dupHandoff.category).toBe('duplicate_booking');
+      expect(dupHandoff.callerPhone).toBe('9811122334');
 
       // Inventory on 2027-01-10 and 2027-01-11 must have bookedRooms === 1 (not 2 or 3).
       const invRows = await db.roomDailyInventory.findMany({
@@ -614,6 +688,245 @@ describe('Step 4 HTTP API on Neon test branch', () => {
       expect(invRows).toHaveLength(2);
       for (const row of invRows) {
         expect(row.bookedRooms).toBe(1);
+      }
+    });
+
+    it('uses per-hotel hold expiry and lazily releases expired holds after server sleep', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      try {
+        // Hotel B uses 45-minute hold expiry vs Hotel A's 15-minute hold expiry.
+        const quoteB = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelBKey)
+          .send({ room: 'cottage', date: '2027-02-01', nights: 1, guests: 2, rooms: 1 });
+        const bookB = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelBKey)
+          .send({
+            quote_id: (quoteB.body as { quote_id: string }).quote_id,
+            name: 'Hold Config Guest',
+            phone: '9844001100',
+          });
+        expect(bookB.body).toMatchObject({
+          saved: true,
+          booking_hold_minutes: 45,
+          hold_expires_at: new Date(fixedNow.getTime() + 45 * 60_000).toISOString(),
+        });
+
+        // Hotel A suite has totalRooms = 2; book all 2 rooms on 2027-02-05 (15-min hold).
+        const quoteA = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'suite', date: '2027-02-05', nights: 1, guests: 4, rooms: 2 });
+        const bookA = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (quoteA.body as { quote_id: string }).quote_id,
+            name: 'Sleep Release Caller',
+            phone: '9844002200',
+          });
+        expect(bookA.body).toMatchObject({
+          saved: true,
+          booking_hold_minutes: 15,
+          hold_expires_at: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+        });
+        const heldBookingRef = (bookA.body as { booking_ref: string }).booking_ref;
+
+        // Before expiry (+10 min): rooms are still held -> unavailable.
+        clockNow = new Date(fixedNow.getTime() + 10 * 60_000);
+        const beforeExpiryQuote = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'suite', date: '2027-02-05', nights: 1, guests: 2, rooms: 2 });
+        expect(beforeExpiryQuote.body).toMatchObject({ available: false });
+
+        // Simulate server asleep past 15-min hold (+20 min); no background timer ran.
+        // Next request lazily releases the hold and makes the rooms available again.
+        clockNow = new Date(fixedNow.getTime() + 20 * 60_000);
+        const afterExpiryQuote = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'suite', date: '2027-02-05', nights: 1, guests: 2, rooms: 2 });
+        expect(afterExpiryQuote.body).toMatchObject({
+          available: true,
+          rate_per_night: 4500,
+        });
+
+        const releasedBooking = await db.booking.findUniqueOrThrow({
+          where: { bookingRef: heldBookingRef },
+        });
+        expect(releasedBooking.status).toBe('EXPIRED');
+        expect(releasedBooking.holdReleasedAt).toEqual(clockNow);
+
+        // Expired hold must create a staff handoff so nobody is silently dropped.
+        const expiredHandoffs = await db.handoff.findMany({
+          where: {
+            hotelId: hotelAId,
+            bookingId: releasedBooking.id,
+            category: 'expired_hold',
+          },
+        });
+        expect(expiredHandoffs).toHaveLength(1);
+        expect(expiredHandoffs[0]?.callerPhone).toBe('9844002200');
+        expect(expiredHandoffs[0]?.details).toContain(heldBookingRef);
+
+        // Even the original caller can book again after their previous hold expired.
+        const rebook = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (afterExpiryQuote.body as { quote_id: string }).quote_id,
+            name: 'Sleep Release Caller',
+            phone: '9844002200',
+          });
+        expect(rebook.body).toMatchObject({ saved: true, status: 'REQUESTED' });
+      } finally {
+        clockNow = fixedNow;
+      }
+    });
+
+    it('releases expired holds exactly once under concurrent requests without double-decrement or overbooking', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      try {
+        // Test A: 5 concurrent releaseExpiredBookingHolds calls must release exactly once.
+        const testDate = new Date('2027-02-12T00:00:00.000Z');
+        await db.roomDailyInventory.create({
+          data: {
+            hotelId: hotelAId,
+            roomTypeId: hotelADeluxeId,
+            date: testDate,
+            totalRooms: 4,
+            bookedRooms: 1, // 1 active unrelated room already booked
+            ratePaise: 280000,
+            floorRatePaise: 250000,
+            stepPaise: 15000,
+          },
+        });
+
+        const qHold = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'deluxe', date: '2027-02-12', nights: 1, guests: 4, rooms: 2 });
+        const bHold = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (qHold.body as { quote_id: string }).quote_id,
+            name: 'Concurrent Expiry Hold',
+            phone: '9855001100',
+          });
+        expect(bHold.body).toMatchObject({ saved: true });
+        const holdRef = (bHold.body as { booking_ref: string }).booking_ref;
+
+        // Now bookedRooms = 1 (active) + 2 (hold) = 3.
+        const expiryMoment = new Date(fixedNow.getTime() + 16 * 60_000);
+        const releaseResults = await Promise.all(
+          Array.from({ length: 5 }, () => releaseExpiredBookingHolds(db, hotelAId, expiryMoment)),
+        );
+        const totalReleased = releaseResults.reduce((sum, r) => sum + r.releasedCount, 0);
+        expect(totalReleased).toBe(1);
+
+        const invAfterDirectRelease = await db.roomDailyInventory.findUniqueOrThrow({
+          where: { roomTypeId_date: { roomTypeId: hotelADeluxeId, date: testDate } },
+        });
+        expect(invAfterDirectRelease.bookedRooms).toBe(1);
+
+        const expiredRow = await db.booking.findUniqueOrThrow({ where: { bookingRef: holdRef } });
+        expect(expiredRow.status).toBe('EXPIRED');
+        expect(expiredRow.holdReleasedAt).toEqual(expiryMoment);
+
+        const concurrentExpiredHandoffs = await db.handoff.findMany({
+          where: {
+            hotelId: hotelAId,
+            bookingId: expiredRow.id,
+            category: 'expired_hold',
+          },
+        });
+        expect(concurrentExpiredHandoffs).toHaveLength(1);
+
+        // Test B: Race 2 concurrent /booking calls when 1 expired hold (2 rooms) frees up at expiry.
+        const raceDate = new Date('2027-02-18T00:00:00.000Z');
+        await db.roomDailyInventory.create({
+          data: {
+            hotelId: hotelAId,
+            roomTypeId: hotelADeluxeId,
+            date: raceDate,
+            totalRooms: 4,
+            bookedRooms: 2, // 2 already booked; 2 free right now
+            ratePaise: 280000,
+            floorRatePaise: 250000,
+            stepPaise: 15000,
+          },
+        });
+
+        // Two callers get quotes while 2 rooms are still open; a third caller grabs a 15-min hold.
+        const [raceQ1, raceQ2, raceHoldQ] = await Promise.all([
+          request(testApp)
+            .post('/quote')
+            .set('x-api-key', hotelAKey)
+            .send({ room: 'deluxe', date: '2027-02-18', nights: 1, guests: 4, rooms: 2 }),
+          request(testApp)
+            .post('/quote')
+            .set('x-api-key', hotelAKey)
+            .send({ room: 'deluxe', date: '2027-02-18', nights: 1, guests: 4, rooms: 2 }),
+          request(testApp)
+            .post('/quote')
+            .set('x-api-key', hotelAKey)
+            .send({ room: 'deluxe', date: '2027-02-18', nights: 1, guests: 4, rooms: 2 }),
+        ]);
+
+        const raceHoldBook = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (raceHoldQ.body as { quote_id: string }).quote_id,
+            name: 'Temporary Holder',
+            phone: '9855002200',
+          });
+        expect(raceHoldBook.body).toMatchObject({ saved: true });
+
+        // Advance clock past hold expiry (+16 min, still within 30-min quote TTL for raceQ1/raceQ2)
+        // and fire both bookings concurrently. Exactly 1 must win the released 2 rooms.
+        clockNow = new Date(fixedNow.getTime() + 16 * 60_000);
+        const [raceRes1, raceRes2] = await Promise.all([
+          request(testApp)
+            .post('/booking')
+            .set('x-api-key', hotelAKey)
+            .send({
+              quote_id: (raceQ1.body as { quote_id: string }).quote_id,
+              name: 'Race Winner Or Loser 1',
+              phone: '9855003301',
+            }),
+          request(testApp)
+            .post('/booking')
+            .set('x-api-key', hotelAKey)
+            .send({
+              quote_id: (raceQ2.body as { quote_id: string }).quote_id,
+              name: 'Race Winner Or Loser 2',
+              phone: '9855003302',
+            }),
+        ]);
+
+        expect(raceRes1.status).toBe(200);
+        expect(raceRes2.status).toBe(200);
+
+        const raceBodies = [
+          raceRes1.body as { saved?: boolean; available?: boolean },
+          raceRes2.body as { saved?: boolean; available?: boolean },
+        ];
+        expect(raceBodies.filter((r) => r.saved === true)).toHaveLength(1);
+        expect(raceBodies.filter((r) => r.available === false)).toHaveLength(1);
+
+        const raceInv = await db.roomDailyInventory.findUniqueOrThrow({
+          where: { roomTypeId_date: { roomTypeId: hotelADeluxeId, date: raceDate } },
+        });
+        expect(raceInv.bookedRooms).toBe(4);
+        expect(raceInv.bookedRooms).toBeLessThanOrEqual(raceInv.totalRooms);
+      } finally {
+        clockNow = fixedNow;
       }
     });
 
@@ -645,6 +958,9 @@ describe('Step 4 HTTP API on Neon test branch', () => {
           .set('x-api-key', hotelAKey)
           .send({ quote_id: quoteId2, name: 'Caller Two', phone: '9822000002' }),
       ]);
+
+      expect(res1.status).toBe(200);
+      expect(res2.status).toBe(200);
 
       const results = [
         res1.body as { saved?: boolean; available?: boolean },
@@ -701,6 +1017,479 @@ describe('Step 4 HTTP API on Neon test branch', () => {
         .send({ category: 'taxi', details: '   ' });
       expect(badDetails.status).toBe(200);
       expect(badDetails.body).toEqual({ error: 'Need details' });
+    });
+  });
+
+  describe('Step 5: Verified booking lookup/change/cancel, staff confirm, service requests, FAQs, and Bolna tools', () => {
+    it('requires booking_ref + phone, masks non-existence, throttles brute force, and leaves booking unchanged on change/cancel requests', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      const quoteRes = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-03-01', nights: 2, guests: 2, rooms: 1 });
+      const bookRes = await request(testApp)
+        .post('/booking')
+        .set('x-api-key', hotelAKey)
+        .send({
+          quote_id: (quoteRes.body as { quote_id: string }).quote_id,
+          name: 'Ananya Verma',
+          phone: '9866001122',
+        });
+      const bookingRef = (bookRes.body as { booking_ref: string }).booking_ref;
+
+      // Wrong phone vs unknown ref must return identical failure payloads (no existence leak).
+      const wrongPhone = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: bookingRef, phone: '9866009999' });
+      const unknownRef = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'BK-DOESNOT1', phone: '9866009998' });
+      const crossHotel = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelBKey)
+        .send({ booking_ref: bookingRef, phone: '9866001122' });
+
+      expect(wrongPhone.status).toBe(200);
+      expect(wrongPhone.body).toEqual(unknownRef.body);
+      expect(wrongPhone.body).toEqual(crossHotel.body);
+      expect(wrongPhone.body).toMatchObject({ verified: false });
+
+      // Valid ref + phone succeeds.
+      const verifiedLookup = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: bookingRef, phone: '+91 98660 01122' });
+      expect(verifiedLookup.status).toBe(200);
+      expect(verifiedLookup.body).toMatchObject({
+        verified: true,
+        booking_ref: bookingRef,
+        status: 'REQUESTED',
+        room: 'deluxe',
+        check_in_date: '2027-03-01',
+        check_out_date: '2027-03-03',
+        nights: 2,
+      });
+      expect((verifiedLookup.body as { say: string }).say).toContain('NOT confirmed');
+
+      // Change request creates a BOOKING_CHANGE ServiceRequest and does NOT alter Booking row.
+      const changeRes = await request(testApp)
+        .post('/booking/change')
+        .set('x-api-key', hotelAKey)
+        .send({
+          booking_ref: bookingRef,
+          phone: '9866001122',
+          details: 'Shift check-in to 2027-03-05 for 3 nights',
+          requested_check_in_date: '2027-03-05',
+          requested_nights: '3',
+        });
+      expect(changeRes.status).toBe(200);
+      expect(changeRes.body).toMatchObject({
+        verified: true,
+        saved: true,
+        request_type: 'BOOKING_CHANGE',
+        booking_ref: bookingRef,
+      });
+      expect((changeRes.body as { say: string }).say).toContain('NOT confirmed');
+
+      // Cancellation request creates a BOOKING_CANCELLATION ServiceRequest and does NOT cancel Booking row.
+      const cancelRes = await request(testApp)
+        .post('/booking/cancel')
+        .set('x-api-key', hotelAKey)
+        .send({
+          booking_ref: bookingRef,
+          phone: '9866001122',
+          reason: 'Travel plans postponed',
+        });
+      expect(cancelRes.status).toBe(200);
+      expect(cancelRes.body).toMatchObject({
+        verified: true,
+        saved: true,
+        request_type: 'BOOKING_CANCELLATION',
+        booking_ref: bookingRef,
+      });
+      expect((cancelRes.body as { say: string }).say).toContain('NOT confirmed');
+
+      const bookingRow = await db.booking.findUniqueOrThrow({ where: { bookingRef } });
+      expect(bookingRow.status).toBe('REQUESTED');
+      expect(formatUtcDateIso(bookingRow.checkInDate)).toBe('2027-03-01');
+      expect(bookingRow.nights).toBe(2);
+
+      const serviceReqs = await db.serviceRequest.findMany({
+        where: { hotelId: hotelAId, bookingId: bookingRow.id },
+        orderBy: { createdAt: 'asc' },
+      });
+      expect(serviceReqs.map((r) => r.type)).toEqual(['BOOKING_CHANGE', 'BOOKING_CANCELLATION']);
+
+      // Repeated failed verification attempts get throttled after 5 failures (even rotating phone numbers).
+      for (let i = 1; i <= 5; i += 1) {
+        const fail = await request(testApp)
+          .post('/booking/lookup')
+          .set('x-api-key', hotelAKey)
+          .send({ booking_ref: bookingRef, phone: `980000000${String(i)}` });
+        expect(fail.body).toMatchObject({ verified: false });
+      }
+      const lockedOut = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: bookingRef, phone: '9866001122' });
+      expect(lockedOut.body).toMatchObject({ verified: false, rate_limited: true });
+
+      // Per-IP verification route limiter also blocks excessive bursts across random refs.
+      const strictApp = createApp({
+        prisma: db,
+        logger: createLogger(true),
+        now: () => clockNow,
+        verificationRateLimitMax: 2,
+      });
+      await request(strictApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'BK-BURST001', phone: '9811111111' });
+      await request(strictApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'BK-BURST002', phone: '9811111112' });
+      const throttledBurst = await request(strictApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'BK-BURST003', phone: '9811111113' });
+      expect(throttledBurst.body).toMatchObject({ verified: false, rate_limited: true });
+    });
+
+    it('supports staff-only booking confirmation that stops hold expiry and cannot be called by the voice agent', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+      const staffBookingsService = createBookingsService(db, { now: () => clockNow });
+
+      try {
+        const quoteRes = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'deluxe', date: '2027-03-10', nights: 1, guests: 2, rooms: 2 });
+        const bookRes = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (quoteRes.body as { quote_id: string }).quote_id,
+            name: 'Staff Confirmed Guest',
+            phone: '9877001122',
+          });
+        const bookingRef = (bookRes.body as { booking_ref: string }).booking_ref;
+
+        // No HTTP confirm route exists for the voice agent.
+        const voiceConfirmAttempt = await request(testApp)
+          .post('/booking/confirm')
+          .set('x-api-key', hotelAKey)
+          .send({ booking_ref: bookingRef });
+        expect(voiceConfirmAttempt.status).toBe(404);
+
+        const confirmRes = await staffBookingsService.confirmBookingByStaff(
+          hotelAId,
+          bookingRef,
+          'manager@sunriseresort',
+        );
+        expect(confirmRes).toMatchObject({
+          confirmed: true,
+          booking_ref: bookingRef,
+          status: 'CONFIRMED',
+        });
+
+        const updatedRow = await db.booking.findUniqueOrThrow({ where: { bookingRef } });
+        expect(updatedRow.status).toBe('CONFIRMED');
+        expect(updatedRow.holdExpiresAt).toBeNull();
+        expect(updatedRow.confirmedBy).toBe('manager@sunriseresort');
+
+        // Advance clock well past the 15-min hold expiry: rooms stay held and no expired_hold handoff is created.
+        clockNow = new Date(fixedNow.getTime() + 60 * 60_000);
+        const releaseCheck = await releaseExpiredBookingHolds(db, hotelAId, clockNow);
+        expect(releaseCheck.releasedBookingIds).not.toContain(updatedRow.id);
+
+        const afterSleepLookup = await request(testApp)
+          .post('/booking/lookup')
+          .set('x-api-key', hotelAKey)
+          .send({ booking_ref: bookingRef, phone: '9877001122' });
+        expect(afterSleepLookup.body).toMatchObject({
+          verified: true,
+          booking_ref: bookingRef,
+          status: 'STAFF_APPROVED',
+        });
+        expect(JSON.stringify(afterSleepLookup.body).toLowerCase()).not.toContain('confirmed');
+
+        // Also ensure an expired booking cannot be confirmed after its hold has already expired.
+        const quoteExpired = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'deluxe', date: '2027-03-12', nights: 1, guests: 1, rooms: 1 });
+        const bookExpired = await request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (quoteExpired.body as { quote_id: string }).quote_id,
+            name: 'Too Late Guest',
+            phone: '9877009988',
+          });
+        const expiredRef = (bookExpired.body as { booking_ref: string }).booking_ref;
+        clockNow = new Date(clockNow.getTime() + 20 * 60_000);
+
+        const lateStaffConfirm = await staffBookingsService.confirmBookingByStaff(
+          hotelAId,
+          expiredRef,
+          'manager@sunriseresort',
+        );
+        expect(lateStaffConfirm).toEqual({
+          confirmed: false,
+          error: 'Cannot confirm a cancelled or expired booking',
+        });
+      } finally {
+        clockNow = fixedNow;
+      }
+    });
+
+    it('logs housekeeping, wake-up call, restaurant reservation, taxi, and high-priority complaint requests', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      const housekeeping = await request(testApp)
+        .post('/requests/housekeeping')
+        .set('x-api-key', hotelAKey)
+        .send({ details: 'Need 2 extra bath towels', room_no: '205', phone: '' });
+      expect(housekeeping.status).toBe(200);
+      expect(housekeeping.body).toMatchObject({
+        saved: true,
+        request_type: 'HOUSEKEEPING',
+        priority: 'NORMAL',
+      });
+
+      const wakeup = await request(testApp)
+        .post('/requests/wakeup')
+        .set('x-api-key', hotelAKey)
+        .send({ wake_time: '06:00 AM', date: '2026-12-26', room_no: '205', phone: '' });
+      expect(wakeup.status).toBe(200);
+      expect(wakeup.body).toMatchObject({
+        saved: true,
+        request_type: 'WAKE_UP_CALL',
+        priority: 'NORMAL',
+      });
+
+      const restaurant = await request(testApp)
+        .post('/requests/restaurant')
+        .set('x-api-key', hotelAKey)
+        .send({
+          date: '2026-12-26',
+          reservation_time: '08:30 PM',
+          party_size: '4',
+          name: 'Neha Singh',
+          phone: '9888001122',
+          room_no: '',
+          details: 'Window table if possible',
+        });
+      expect(restaurant.status).toBe(200);
+      expect(restaurant.body).toMatchObject({
+        saved: true,
+        request_type: 'RESTAURANT_RESERVATION',
+        priority: 'NORMAL',
+      });
+
+      const taxi = await request(testApp).post('/requests/taxi').set('x-api-key', hotelAKey).send({
+        pickup_time: '07:00 AM',
+        destination: 'Udaipur Airport',
+        date: '',
+        passengers: '',
+        name: 'Neha Singh',
+        phone: '9888001122',
+      });
+      expect(taxi.status).toBe(200);
+      expect(taxi.body).toMatchObject({
+        saved: true,
+        request_type: 'TAXI',
+        priority: 'NORMAL',
+      });
+
+      const complaint = await request(testApp)
+        .post('/requests/complaint')
+        .set('x-api-key', hotelAKey)
+        .send({
+          details: 'AC is making loud rattling noise',
+          category: 'ac',
+          room_no: '205',
+          phone: '9888001122',
+        });
+      expect(complaint.status).toBe(200);
+      expect(complaint.body).toMatchObject({
+        saved: true,
+        request_type: 'COMPLAINT',
+        priority: 'HIGH',
+      });
+
+      const createdIds = [
+        (housekeeping.body as { request_id: string }).request_id,
+        (wakeup.body as { request_id: string }).request_id,
+        (restaurant.body as { request_id: string }).request_id,
+        (taxi.body as { request_id: string }).request_id,
+        (complaint.body as { request_id: string }).request_id,
+      ];
+      const rows = await db.serviceRequest.findMany({
+        where: { id: { in: createdIds }, hotelId: hotelAId },
+      });
+      expect(rows).toHaveLength(5);
+
+      for (const body of [
+        housekeeping.body,
+        wakeup.body,
+        restaurant.body,
+        taxi.body,
+        complaint.body,
+      ]) {
+        const say = (body as { say: string }).say.toLowerCase();
+        expect(say).not.toMatch(/(?<!not )confirmed/);
+      }
+
+      const badTaxiDate = await request(testApp)
+        .post('/requests/taxi')
+        .set('x-api-key', hotelAKey)
+        .send({
+          pickup_time: '07:00 AM',
+          destination: 'Airport',
+          date: '2026-02-31',
+          name: 'Neha Singh',
+          phone: '9888001122',
+        });
+      expect(badTaxiDate.body).toEqual({ error: 'Invalid calendar date; use YYYY-MM-DD' });
+    });
+
+    it('answers per-hotel FAQs from Postgres and hands off missing, health, and emergency questions', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      const faqA = await request(testApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'What time is breakfast?' });
+      expect(faqA.body).toMatchObject({
+        found: true,
+        topic: 'breakfast',
+        answer: 'Breakfast at Hotel A is 8:00 AM to 10:30 AM.',
+      });
+
+      const faqB = await request(testApp)
+        .post('/faq')
+        .set('x-api-key', hotelBKey)
+        .send({ question: 'What time is breakfast?' });
+      expect(faqB.body).toMatchObject({
+        found: true,
+        topic: 'breakfast',
+        answer: 'Breakfast at Hotel B is 7:30 AM to 10:00 AM.',
+      });
+
+      const checkInFaq = await request(testApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'What is your check-in and check-out time?' });
+      expect(checkInFaq.body).toMatchObject({
+        found: true,
+        topic: 'check_in_out',
+      });
+      expect((checkInFaq.body as { answer: string }).answer).toContain('14:00');
+
+      // Hotel B does not have a pool FAQ -> must hand off instead of inventing an answer.
+      const missingFaq = await request(testApp).post('/faq').set('x-api-key', hotelBKey).send({
+        question: 'Do you have a swimming pool?',
+        name: 'Curious Guest',
+        phone: '9899001122',
+      });
+      expect(missingFaq.body).toMatchObject({
+        found: false,
+        handoff: true,
+        saved: true,
+      });
+      const missingHandoff = await db.handoff.findUniqueOrThrow({
+        where: { id: (missingFaq.body as { handoff_id: string }).handoff_id },
+      });
+      expect(missingHandoff.hotelId).toBe(hotelBId);
+      expect(missingHandoff.category).toBe('faq_missing');
+
+      const healthFaq = await request(testApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'I have a fever, what medicine should I take?' });
+      expect(healthFaq.body).toMatchObject({
+        found: false,
+        handoff: true,
+        health_handoff: true,
+      });
+      const healthHandoff = await db.handoff.findUniqueOrThrow({
+        where: { id: (healthFaq.body as { handoff_id: string }).handoff_id },
+      });
+      expect(healthHandoff.category).toBe('health');
+      expect(healthHandoff.priority).toBe('HIGH');
+
+      const emergencyFaq = await request(testApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'Someone has chest pain and needs an ambulance' });
+      expect(emergencyFaq.body).toMatchObject({
+        found: false,
+        handoff: true,
+        emergency: true,
+      });
+      expect((emergencyFaq.body as { say: string }).say).toContain('112');
+    });
+
+    it('ships valid Bolna custom_task JSON tools and updated IST/relative-date prompt without confirm tool', () => {
+      const repoRoot = path.resolve(__dirname, '../../..');
+      const toolsDir = path.join(repoRoot, 'agent', 'tools');
+      const toolFiles = fs
+        .readdirSync(toolsDir)
+        .filter((f) => f.endsWith('.json'))
+        .sort();
+
+      expect(toolFiles).toEqual([
+        'bargain.json',
+        'booking.json',
+        'booking_cancel.json',
+        'booking_change.json',
+        'booking_lookup.json',
+        'complaint.json',
+        'handoff.json',
+        'hotel_faq.json',
+        'housekeeping.json',
+        'quote.json',
+        'restaurant_reservation.json',
+        'taxi_request.json',
+        'wakeup_call.json',
+      ]);
+
+      for (const file of toolFiles) {
+        const raw = fs.readFileSync(path.join(toolsDir, file), 'utf8');
+        const def = JSON.parse(raw) as {
+          name: string;
+          description: string;
+          pre_call_message: string;
+          parameters: { properties: Record<string, unknown>; required: string[] };
+          key: string;
+          value: {
+            method: string;
+            url: string;
+            headers: Record<string, string>;
+            param: Record<string, string>;
+          };
+        };
+
+        expect(def.key).toBe('custom_task');
+        expect(def.value.method).toBe('POST');
+        expect(def.value.url).not.toContain('confirm');
+        expect(def.value.headers['x-api-key']).toBe('<HOTEL_API_KEY>');
+        for (const propName of Object.keys(def.parameters.properties)) {
+          expect(def.value.param[propName]).toBe(`%(${propName})s`);
+        }
+      }
+
+      const prompt = fs.readFileSync(path.join(repoRoot, 'agent', 'prompt.md'), 'utf8');
+      expect(prompt).toContain('Asia/Kolkata');
+      expect(prompt).toContain('"kal"');
+      expect(prompt).toContain('room type');
+      expect(prompt).toContain('hotel_faq');
+      expect(prompt).toContain('112');
     });
   });
 });

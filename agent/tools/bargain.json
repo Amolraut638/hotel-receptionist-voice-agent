@@ -1,0 +1,27 @@
+{
+  "name": "bargain",
+  "description": "Request one step lower rate on an existing active quote when the caller asks for a discount. Stop negotiating when final=true.",
+  "pre_call_message": "Let me check if a better rate is available for your quote.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "quote_id": {
+        "type": "string",
+        "description": "The quote_id returned earlier by the quote tool."
+      }
+    },
+    "required": ["quote_id"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/bargain",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "quote_id": "%(quote_id)s"
+    }
+  }
+}

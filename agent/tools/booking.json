@@ -1,0 +1,37 @@
+{
+  "name": "booking",
+  "description": "Create an unconfirmed booking request from an active quote after reading details back and collecting caller name and 10-digit Indian phone. Never say the booking is confirmed.",
+  "pre_call_message": "Saving your booking request now.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "quote_id": {
+        "type": "string",
+        "description": "The quote_id returned by quote/bargain."
+      },
+      "name": {
+        "type": "string",
+        "description": "Caller's full name."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Caller's 10-digit Indian phone number."
+      }
+    },
+    "required": ["quote_id", "name", "phone"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/booking",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "quote_id": "%(quote_id)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s"
+    }
+  }
+}

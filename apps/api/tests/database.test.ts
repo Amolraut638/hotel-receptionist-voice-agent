@@ -5,6 +5,7 @@ import {
   assertSeparateTestDatabaseUrl,
   createPrismaClient,
   deriveDirectUrl,
+  wakePrismaClient,
   withNeonPoolerParams,
 } from '../src/lib/prisma';
 import { seedSampleHotels } from '../prisma/seedData';
@@ -90,7 +91,7 @@ describe('Neon PostgreSQL + Prisma multi-hotel schema and seed (test branch)', (
     );
 
     prisma = createPrismaClient(testDatabaseUrl);
-    await prisma.$connect();
+    await wakePrismaClient(prisma);
 
     await seedSampleHotels(prisma, {
       sunriseApiKey: sunriseKey,
@@ -205,8 +206,10 @@ describe('Neon PostgreSQL + Prisma multi-hotel schema and seed (test branch)', (
     expect(sunrise.taxEnabled).toBe(false);
     expect(sunrise.taxLabel).toBeNull();
     expect(sunrise.taxRateBps).toBeNull();
+    expect(sunrise.bookingHoldMinutes).toBe(30);
     expect(himalayan.taxEnabled).toBe(false);
     expect(himalayan.taxRateBps).toBeNull();
+    expect(himalayan.bookingHoldMinutes).toBe(45);
 
     try {
       const updated = await db.hotel.update({
@@ -249,13 +252,19 @@ describe('Neon PostgreSQL + Prisma multi-hotel schema and seed (test branch)', (
       where: { slug: 'himalayan-pine-lodge-sample' },
     });
 
-    const [sunriseRooms, himalayanRooms] = await Promise.all([
+    const [sunriseRooms, himalayanRooms, sunriseFaqs, himalayanFaqs] = await Promise.all([
       db.roomType.findMany({ where: { hotelId: sunrise.id } }),
       db.roomType.findMany({ where: { hotelId: himalayan.id } }),
+      db.hotelFaq.findMany({ where: { hotelId: sunrise.id } }),
+      db.hotelFaq.findMany({ where: { hotelId: himalayan.id } }),
     ]);
 
     expect(sunriseRooms.map((r) => r.code).sort()).toEqual(['deluxe', 'suite']);
     expect(himalayanRooms.map((r) => r.code).sort()).toEqual(['cottage', 'standard']);
+    expect(sunriseFaqs.length).toBeGreaterThanOrEqual(2);
+    expect(himalayanFaqs.length).toBeGreaterThanOrEqual(2);
+    expect(sunriseFaqs.every((f) => f.hotelId === sunrise.id)).toBe(true);
+    expect(himalayanFaqs.every((f) => f.hotelId === himalayan.id)).toBe(true);
 
     const [sunriseGuests, himalayanGuests] = await Promise.all([
       db.guest.findMany({ where: { hotelId: sunrise.id } }),

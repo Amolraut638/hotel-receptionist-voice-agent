@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { emptyToUndefined } from '../../lib/validation';
 
 function parseWholeNumber(max: number) {
   return z.union([
@@ -20,9 +21,9 @@ export const quoteSchema = z.object({
     .regex(/^\d{4}-\d{2}-\d{2}$/),
   nights: parseWholeNumber(30),
   guests: parseWholeNumber(200),
-  rooms: parseWholeNumber(100).default(1),
-  name: z.string().trim().min(1).max(120).optional(),
-  phone: z.string().trim().min(1).max(20).optional(),
+  rooms: emptyToUndefined(parseWholeNumber(100).optional().default(1)),
+  name: emptyToUndefined(z.string().trim().min(1).max(120).optional()),
+  phone: emptyToUndefined(z.string().trim().min(1).max(20).optional()),
 });
 
 export type QuoteInput = z.infer<typeof quoteSchema>;

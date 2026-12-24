@@ -1,0 +1,42 @@
+{
+  "name": "housekeeping",
+  "description": "Log a housekeeping request (extra towels, pillows, room cleaning, toiletries, etc.). Requires details and at least a room number or phone number.",
+  "pre_call_message": "Noting your housekeeping request now.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "details": {
+        "type": "string",
+        "description": "What housekeeping item or service the guest needs."
+      },
+      "room_no": {
+        "type": "string",
+        "description": "Guest's room number if staying at the hotel."
+      },
+      "name": {
+        "type": "string",
+        "description": "Guest's name if provided."
+      },
+      "phone": {
+        "type": "string",
+        "description": "Guest's 10-digit Indian phone number."
+      }
+    },
+    "required": ["details"]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "url": "https://<YOUR_API_BASE_URL>/requests/housekeeping",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "<HOTEL_API_KEY>"
+    },
+    "param": {
+      "details": "%(details)s",
+      "room_no": "%(room_no)s",
+      "name": "%(name)s",
+      "phone": "%(phone)s"
+    }
+  }
+}
