@@ -1,6 +1,6 @@
 {
   "name": "booking",
-  "description": "Create an unconfirmed booking request from an active quote after reading details back and collecting caller name and 10-digit Indian phone. Never say the booking is confirmed.",
+  "description": "Create an unconfirmed booking request from an active quote after reading details back and collecting caller name and 10-digit Indian phone. Speak the returned 6-digit booking_ref one digit at a time and never say the booking is confirmed.",
   "pre_call_message": "Saving your booking request now.",
   "parameters": {
     "type": "object",

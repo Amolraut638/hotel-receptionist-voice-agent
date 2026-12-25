@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { compactBookingRef } from '../../lib/bookingRef';
 import { normalizeIndianPhone } from '../../lib/phone';
 import { emptyToUndefined } from '../../lib/validation';
 
@@ -13,9 +14,12 @@ const normalizedPhoneField = z
 const bookingRefField = z
   .string()
   .trim()
-  .min(3)
-  .max(40)
-  .transform((val) => val.toUpperCase());
+  .max(60)
+  .refine((val) => {
+    const compact = compactBookingRef(val);
+    return compact.length >= 3 && compact.length <= 40;
+  }, 'Valid booking reference required')
+  .transform((val) => val.trim().toUpperCase());
 
 export const bookingSchema = z.object({
   quote_id: z.string().trim().min(1).max(40),

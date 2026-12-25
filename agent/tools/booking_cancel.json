@@ -7,7 +7,7 @@
     "properties": {
       "booking_ref": {
         "type": "string",
-        "description": "The booking reference ID."
+        "description": "The 6-digit booking reference (e.g. 482913) or older BK reference (e.g. BK-E186E54A)."
       },
       "phone": {
         "type": "string",

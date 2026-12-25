@@ -27,7 +27,9 @@ import {
   wakePrismaClient,
 } from '../src/lib/prisma';
 import { type AlertsService, createAlertsService } from '../src/modules/alerts/alerts.service';
+import { getBookingRefLookupVariants } from '../src/lib/bookingRef';
 import { releaseExpiredBookingHolds } from '../src/modules/bookings/bookingHolds';
+import { renderBolnaToolDefinition } from '../src/scripts/setupBolnaTools';
 import { createBookingsService } from '../src/modules/bookings/bookings.service';
 
 describe('Unit helpers: dates, money/tax, phone, and env', () => {
@@ -762,7 +764,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         booking_hold_minutes: 15,
       });
       const bookingRef = (book1.body as { booking_ref: string }).booking_ref;
-      expect(bookingRef).toMatch(/^BK-[A-F0-9]{8}$/);
+      expect(bookingRef).toMatch(/^\d{6}$/);
       expect((book1.body as { say: string }).say).toContain('NOT confirmed');
       expect((book1.body as { say: string }).say.toLowerCase()).not.toMatch(/(?<!not )confirmed/);
 
@@ -1316,7 +1318,172 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         .post('/booking/lookup')
         .set('x-api-key', hotelAKey)
         .send({ booking_ref: 'BK-BURST003', phone: '9811111113' });
-      expect(throttledBurst.body).toMatchObject({ verified: false, rate_limited: true });
+      expect(throttledBurst.body as { verified: boolean; rate_limited?: boolean }).toMatchObject({
+        verified: false,
+        rate_limited: true,
+      });
+    });
+
+    it('generates unique 6-digit booking refs (retrying DB collisions) and matches spaces, hyphens, lowercase, and missing BK prefix while enforcing phone verification and lockouts', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      expect(getBookingRefLookupVariants('bk e186-e54a').rateLimitKey).toBe('E186E54A');
+      expect(getBookingRefLookupVariants('E186E54A').exactCandidates).toContain('BK-E186E54A');
+      expect(getBookingRefLookupVariants('4 8 2-9 1 3').rateLimitKey).toBe('482913');
+
+      // 1. Seed a legacy BK-XXXXXXXX booking and verify spaces, hyphens, lowercase, and missing BK prefix.
+      const legacyGuest = await db.guest.upsert({
+        where: { hotelId_phone: { hotelId: hotelAId, phone: '9866778899' } },
+        update: { name: 'Legacy Voice Guest' },
+        create: { hotelId: hotelAId, name: 'Legacy Voice Guest', phone: '9866778899' },
+      });
+      await db.booking.create({
+        data: {
+          hotelId: hotelAId,
+          guestId: legacyGuest.id,
+          roomTypeId: hotelADeluxeId,
+          bookingRef: 'BK-E186E54A',
+          checkInDate: new Date('2027-04-01T00:00:00.000Z'),
+          checkOutDate: new Date('2027-04-03T00:00:00.000Z'),
+          nights: 2,
+          guestsCount: 2,
+          roomsCount: 1,
+          ratePerNightPaise: 280000,
+          totalBeforeTaxPaise: 560000,
+          taxPaise: 0,
+          totalAmountPaise: 560000,
+          status: 'REQUESTED',
+        },
+      });
+
+      const legacyWrongPhone = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'e186 e54a', phone: '9800998877' });
+      expect(legacyWrongPhone.body).toMatchObject({ verified: false });
+
+      const legacySpacesLookup = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'bk e186 e54a', phone: '9866778899' });
+      expect(legacySpacesLookup.body).toMatchObject({
+        verified: true,
+        booking_ref: 'BK-E186E54A',
+        status: 'REQUESTED',
+      });
+
+      const legacyNoBkChange = await request(testApp)
+        .post('/booking/change')
+        .set('x-api-key', hotelAKey)
+        .send({
+          booking_ref: 'e186-e54a',
+          phone: '9866778899',
+          details: 'Prefer late checkout if available',
+        });
+      expect(legacyNoBkChange.body).toMatchObject({
+        verified: true,
+        saved: true,
+        request_type: 'BOOKING_CHANGE',
+        booking_ref: 'BK-E186E54A',
+      });
+
+      const legacyNoBkCancel = await request(testApp)
+        .post('/booking/cancel')
+        .set('x-api-key', hotelAKey)
+        .send({
+          booking_ref: 'e186e54a',
+          phone: '9866778899',
+          reason: 'Trip rescheduled',
+        });
+      expect(legacyNoBkCancel.body).toMatchObject({
+        verified: true,
+        saved: true,
+        request_type: 'BOOKING_CANCELLATION',
+        booking_ref: 'BK-E186E54A',
+      });
+
+      // 2. New 6-digit booking lookup with spaces/hyphens and accidental BK prefix, plus collision retry.
+      const q1 = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-04-05', nights: 1, guests: 2, rooms: 1 });
+      const b1 = await request(testApp)
+        .post('/booking')
+        .set('x-api-key', hotelAKey)
+        .send({
+          quote_id: (q1.body as { quote_id: string }).quote_id,
+          name: 'Six Digit Guest',
+          phone: '9866881122',
+        });
+      const sixDigitRef = (b1.body as { booking_ref: string }).booking_ref;
+      expect(sixDigitRef).toMatch(/^\d{6}$/);
+
+      const spacedSixDigit = `${sixDigitRef.slice(0, 3)} ${sixDigitRef.slice(3)}`;
+      const spacedLookup = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: spacedSixDigit, phone: '9866881122' });
+      expect(spacedLookup.body).toMatchObject({
+        verified: true,
+        booking_ref: sixDigitRef,
+      });
+
+      const prefixedLookup = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: `bk-${sixDigitRef}`, phone: '9866881122' });
+      expect(prefixedLookup.body).toMatchObject({
+        verified: true,
+        booking_ref: sixDigitRef,
+      });
+
+      // Collision retry test: first candidate returns existing sixDigitRef, second returns unique 6 digits.
+      const q2 = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-04-08', nights: 1, guests: 1, rooms: 1 });
+      const hotelARecord = await db.hotel.findUniqueOrThrow({ where: { id: hotelAId } });
+      let candidateIdx = 0;
+      const collisionCandidates = [sixDigitRef, sixDigitRef === '774411' ? '774422' : '774411'];
+      const customBookingsService = createBookingsService(db, {
+        now: () => clockNow,
+        generateBookingRef: () => {
+          const val = collisionCandidates[candidateIdx] ?? '774499';
+          candidateIdx += 1;
+          return val;
+        },
+      });
+      const b2 = await customBookingsService.createBooking(hotelARecord, {
+        quote_id: (q2.body as { quote_id: string }).quote_id,
+        name: 'Collision Retry Guest',
+        phone: '9866883344',
+      });
+      expect(b2).toMatchObject({
+        saved: true,
+        booking_ref: collisionCandidates[1],
+      });
+      expect(candidateIdx).toBe(2);
+
+      // 3. Brute-force lockout cannot be bypassed by varying spacing/casing/missing BK prefix.
+      const bruteVariants = [
+        'bk-e186e54a',
+        'e186e54a',
+        'bk e186 e54a',
+        'e 1 8 6-e 5 4 a',
+        'BKE186E54A',
+      ];
+      for (let i = 0; i < bruteVariants.length; i += 1) {
+        const res = await request(testApp)
+          .post('/booking/lookup')
+          .set('x-api-key', hotelAKey)
+          .send({ booking_ref: bruteVariants[i], phone: `989900000${String(i)}` });
+        expect(res.body).toMatchObject({ verified: false });
+      }
+      const lockedLegacy = await request(testApp)
+        .post('/booking/lookup')
+        .set('x-api-key', hotelAKey)
+        .send({ booking_ref: 'e186 e54a', phone: '9866778899' });
+      expect(lockedLegacy.body).toMatchObject({ verified: false, rate_limited: true });
     });
 
     it('supports staff-only booking confirmation that stops hold expiry and cannot be called by the voice agent', async () => {
@@ -1642,11 +1809,26 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         for (const propName of Object.keys(def.parameters.properties)) {
           expect(def.value.param[propName]).toBe(`%(${propName})s`);
         }
+
+        const rendered = JSON.parse(
+          renderBolnaToolDefinition(raw, 'https://example.onrender.com/', 'hotel-test-key'),
+        ) as typeof def;
+        expect(rendered.value.url).toMatch(/^https:\/\/example\.onrender\.com\//);
+        expect(rendered.value.url).not.toContain('<YOUR_API_BASE_URL>');
+        expect(rendered.value.headers['x-api-key']).toBe('hotel-test-key');
       }
 
       const prompt = fs.readFileSync(path.join(repoRoot, 'agent', 'prompt.md'), 'utf8');
       expect(prompt).toContain('{{current_date}}');
-      expect(prompt).not.toMatch(/(?<!\{)\{current_date\}(?!\})/);
+      expect(prompt).toContain('{{current_time}}');
+      expect(prompt).toContain('{{timezone}}');
+      expect(prompt).not.toMatch(/(?<!\{)\{(current_date|current_time|timezone)\}(?!\})/);
+      expect(prompt).toContain('The greeting has already been spoken. Do not repeat it.');
+      expect(prompt).toContain('BOOKING RULES');
+      expect(prompt).toContain('Aapki request save nahi ho payi hai.');
+      expect(prompt).toContain('digit by digit');
+      expect(prompt).toContain('read back');
+      expect(prompt).toContain('one digit at a time');
       expect(prompt).toContain('Asia/Kolkata');
       expect(prompt).toContain('"kal"');
       expect(prompt).toContain('room type');

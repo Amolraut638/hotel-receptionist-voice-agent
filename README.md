@@ -30,11 +30,13 @@ Production-oriented cloud TypeScript/Express/Neon Postgres backend for an AI voi
   - Concurrency-safe `FOR UPDATE SKIP LOCKED` claiming + `Idempotency-Key` + exponential backoff (up to 5 attempts)
   - `POST /internal/maintenance`: protected endpoint that releases expired holds across hotels and delivers pending/due alert retries
 - **Voice Agent Prompt & Bolna Custom Functions**:
-  - Updated [agent/prompt.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/prompt.md) and 13 Bolna `custom_task` JSON definitions under [agent/tools](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/tools)
+  - Updated [agent/prompt.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/prompt.md) (`{{current_date}}`, `Asia/Kolkata`, `"kal"`) and all 13 Bolna `custom_task` JSON definitions under [agent/tools](file:///c:/Users/ASUS/Downloads/hotel-receptionist/agent/tools)
+  - Benchmarked all 13 live endpoints on Render Free Singapore (`136–281 ms` warm round-trip across all tools; `492–567 ms` on initial connection warmup)
+  - `npm run bolna:tools` (`apps/api`) rotates the sample hotel key in Postgres and writes 13 ready-to-paste JSONs into gitignored `apps/api/dist/bolna-tools/`
 
 ## Known Limits (To Be Built in Steps 7–9)
 
-- Live Render deployment, Bolna webhook & transcript checks, Vercel staff dashboard, masked phone log redaction, and GitHub Actions CI come in Steps 7–9
+- Live Bolna browser test call has not yet been completed by the user; phone-number telephony, Vercel staff dashboard (Step 8), masked phone log redaction, and GitHub Actions CI (Step 9) remain
 - Using `onboarding@resend.dev` in Resend can only deliver to your own Resend account email; verify a custom sender domain in Resend (`EMAIL_FROM`) before onboarding live hotels
 
 ## Environment Variables

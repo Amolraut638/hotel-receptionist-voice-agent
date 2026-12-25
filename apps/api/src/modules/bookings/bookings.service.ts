@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { type BookingStatus, Prisma, type PrismaClient, type QuoteStatus } from '@prisma/client';
+import { generateSixDigitBookingRef, getBookingRefLookupVariants } from '../../lib/bookingRef';
 import {
   addUtcDays,
   formatUtcDateIso,
@@ -133,6 +134,7 @@ export type StaffConfirmResponse =
 export interface BookingsServiceOptions {
   now?: () => Date;
   alertsService?: AlertsService;
+  generateBookingRef?: () => string;
 }
 
 interface LockedQuoteWithRoomRow {
@@ -231,20 +233,74 @@ function describeStatusForCaller(bookingRef: string, status: BookingStatus): str
   }
 }
 
+interface VerifiedBookingSqlRow {
+  id: string;
+  bookingRef: string;
+  guestId: string;
+  status: BookingStatus;
+  checkInDate: Date;
+  checkOutDate: Date;
+  nights: number;
+  roomsCount: number;
+  guestsCount: number;
+  ratePerNightPaise: number;
+  totalBeforeTaxPaise: number;
+  taxPaise: number;
+  totalAmountPaise: number;
+  guestName: string;
+  guestPhone: string;
+  roomCode: string;
+  roomName: string;
+}
+
+const MAX_REF_GEN_ATTEMPTS = 12;
+const MAX_BOOKING_TX_ATTEMPTS = 3;
+
+function isBookingRefUniqueConflict(err: unknown): boolean {
+  if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== 'P2002') {
+    return false;
+  }
+  const target = err.meta?.target;
+  if (Array.isArray(target)) {
+    return target.some((entry) => String(entry).includes('bookingRef'));
+  }
+  return typeof target === 'string' && target.includes('bookingRef');
+}
+
+async function allocateUniqueBookingRef(
+  tx: Prisma.TransactionClient,
+  nextCandidate: () => string,
+): Promise<string> {
+  for (let attempt = 0; attempt < MAX_REF_GEN_ATTEMPTS; attempt += 1) {
+    const candidate = nextCandidate();
+    const variants = getBookingRefLookupVariants(candidate).exactCandidates;
+    const existing = await tx.booking.findFirst({
+      where: { bookingRef: { in: variants } },
+      select: { id: true },
+    });
+    if (!existing) {
+      return candidate;
+    }
+  }
+  throw new Error('Failed to generate a unique booking reference');
+}
+
 export function createBookingsService(
   prisma: PrismaClient,
   options: BookingsServiceOptions = {},
 ): BookingsService {
   const getNow = options.now ?? (() => new Date());
+  const nextBookingRef = options.generateBookingRef ?? generateSixDigitBookingRef;
 
   async function verifyBookingAccess(
     tx: Prisma.TransactionClient,
     hotelId: string,
-    bookingRef: string,
+    bookingRefInput: string,
     phone: string,
     now: Date,
   ): Promise<VerifyBookingResult> {
-    const scopeKeys = [`ref:${bookingRef}`, `phone:${phone}`];
+    const refVariants = getBookingRefLookupVariants(bookingRefInput);
+    const scopeKeys = [`ref:${refVariants.rateLimitKey}`, `phone:${phone}`];
     const existingAttempts = await tx.verificationAttempt.findMany({
       where: { hotelId, scopeKey: { in: scopeKeys } },
     });
@@ -264,15 +320,27 @@ export function createBookingsService(
       };
     }
 
-    const booking = await tx.booking.findFirst({
-      where: { hotelId, bookingRef },
-      include: {
-        guest: { select: { name: true, phone: true } },
-        roomType: { select: { code: true, name: true } },
-      },
-    });
+    const matchedRows = await tx.$queryRaw<VerifiedBookingSqlRow[]>`
+      SELECT b.id, b."bookingRef", b."guestId", b.status, b."checkInDate", b."checkOutDate",
+             b.nights, b."roomsCount", b."guestsCount", b."ratePerNightPaise",
+             b."totalBeforeTaxPaise", b."taxPaise", b."totalAmountPaise",
+             g.name AS "guestName", g.phone AS "guestPhone",
+             r.code AS "roomCode", r.name AS "roomName"
+      FROM "Booking" b
+      JOIN "Guest" g ON g.id = b."guestId"
+      JOIN "RoomType" r ON r.id = b."roomTypeId"
+      WHERE b."hotelId" = ${hotelId}::uuid
+        AND g.phone = ${phone}
+        AND (
+          b."bookingRef" IN (${Prisma.join(refVariants.exactCandidates)})
+          OR UPPER(REPLACE(REPLACE(b."bookingRef", '-', ''), ' ', '')) IN (${Prisma.join(refVariants.compactCandidates)})
+        )
+      ORDER BY b."createdAt" DESC
+      LIMIT 1
+    `;
 
-    if (!booking || booking.guest.phone !== phone) {
+    const match = matchedRows[0];
+    if (!match) {
       const windowCutoff = new Date(now.getTime() - VERIFY_WINDOW_MS);
       const lockedUntil = new Date(now.getTime() + VERIFY_WINDOW_MS);
 
@@ -332,16 +400,39 @@ export function createBookingsService(
       });
     }
 
-    return { ok: true, booking };
+    return {
+      ok: true,
+      booking: {
+        id: match.id,
+        bookingRef: match.bookingRef,
+        guestId: match.guestId,
+        status: match.status,
+        checkInDate: match.checkInDate,
+        checkOutDate: match.checkOutDate,
+        nights: match.nights,
+        roomsCount: match.roomsCount,
+        guestsCount: match.guestsCount,
+        ratePerNightPaise: match.ratePerNightPaise,
+        totalBeforeTaxPaise: match.totalBeforeTaxPaise,
+        taxPaise: match.taxPaise,
+        totalAmountPaise: match.totalAmountPaise,
+        guest: { name: match.guestName, phone: match.guestPhone },
+        roomType: { code: match.roomCode, name: match.roomName },
+      },
+    };
   }
 
   return {
     async createBooking(hotel: AuthenticatedHotel, input: BookingInput): Promise<BookingResponse> {
       const now = getNow();
-      const alertsToDispatch: string[] = [];
+      let alertsToDispatch: string[] = [];
+      let response: BookingResponse | undefined;
 
-      const response = await prisma.$transaction<BookingResponse>(async (tx) => {
-        const lockedQuotes = await tx.$queryRaw<LockedQuoteWithRoomRow[]>`
+      for (let txAttempt = 0; txAttempt < MAX_BOOKING_TX_ATTEMPTS; txAttempt += 1) {
+        alertsToDispatch = [];
+        try {
+          response = await prisma.$transaction<BookingResponse>(async (tx) => {
+            const lockedQuotes = await tx.$queryRaw<LockedQuoteWithRoomRow[]>`
           SELECT q.id, q."quoteCode", q."hotelId", q."roomTypeId", q."checkInDate", q.nights,
                  q."guestsCount", q."roomsCount", q."quotedRatePaise", q."totalBeforeTaxPaise",
                  q."taxPaise", q."totalAmountPaise", q.status, q."expiresAt",
@@ -354,149 +445,149 @@ export function createBookingsService(
           FOR UPDATE OF q
         `;
 
-        const quote = lockedQuotes[0];
-        if (!quote) {
-          return { error: 'Need valid quote_id, name and 10 digit Indian phone' };
-        }
+            const quote = lockedQuotes[0];
+            if (!quote) {
+              return { error: 'Need valid quote_id, name and 10 digit Indian phone' };
+            }
 
-        if (quote.status === 'USED') {
-          const existingForQuote = await tx.booking.findFirst({
-            where: { hotelId: hotel.id, quoteId: quote.id },
-            select: {
-              bookingRef: true,
-              status: true,
-              guest: { select: { phone: true } },
-            },
-          });
+            if (quote.status === 'USED') {
+              const existingForQuote = await tx.booking.findFirst({
+                where: { hotelId: hotel.id, quoteId: quote.id },
+                select: {
+                  bookingRef: true,
+                  status: true,
+                  guest: { select: { phone: true } },
+                },
+              });
 
-          if (existingForQuote && existingForQuote.guest.phone === input.phone) {
-            return {
-              duplicate: true,
-              saved: false,
-              booking_ref: existingForQuote.bookingRef,
-              error: 'This quote has already been used for a booking request',
-              say:
-                existingForQuote.status === 'EXPIRED'
-                  ? `Booking request ${existingForQuote.bookingRef} was noted earlier, NOT confirmed, and its hold expired. Please request a fresh quote.`
-                  : `Booking request ${existingForQuote.bookingRef} was already noted, NOT confirmed. Staff will send the booking link.`,
-            };
-          }
+              if (existingForQuote && existingForQuote.guest.phone === input.phone) {
+                return {
+                  duplicate: true,
+                  saved: false,
+                  booking_ref: existingForQuote.bookingRef,
+                  error: 'This quote has already been used for a booking request',
+                  say:
+                    existingForQuote.status === 'EXPIRED'
+                      ? `Booking request ${existingForQuote.bookingRef} was noted earlier, NOT confirmed, and its hold expired. Please request a fresh quote.`
+                      : `Booking request ${existingForQuote.bookingRef} was already noted, NOT confirmed. Staff will send the booking link.`,
+                };
+              }
 
-          return {
-            duplicate: true,
-            saved: false,
-            error: 'This quote has already been used for a booking request',
-            say: 'This quote has already been used, NOT confirmed. Please request a fresh quote.',
-          };
-        }
+              return {
+                duplicate: true,
+                saved: false,
+                error: 'This quote has already been used for a booking request',
+                say: 'This quote has already been used, NOT confirmed. Please request a fresh quote.',
+              };
+            }
 
-        if (quote.status === 'EXPIRED' || quote.expiresAt <= now) {
-          if (quote.status === 'ACTIVE') {
-            await tx.quote.update({
-              where: { id: quote.id },
-              data: { status: 'EXPIRED' },
-            });
-          }
-          return { error: 'Quote has expired; please get a new quote' };
-        }
+            if (quote.status === 'EXPIRED' || quote.expiresAt <= now) {
+              if (quote.status === 'ACTIVE') {
+                await tx.quote.update({
+                  where: { id: quote.id },
+                  data: { status: 'EXPIRED' },
+                });
+              }
+              return { error: 'Quote has expired; please get a new quote' };
+            }
 
-        const todayIso = getTodayIsoInTimeZone(hotel.timezone, now);
-        const todayUtc = parseIsoDateToUtc(todayIso);
-        if (todayUtc && quote.checkInDate < todayUtc) {
-          return { error: 'Check-in date is now in the past; please request a new quote' };
-        }
+            const todayIso = getTodayIsoInTimeZone(hotel.timezone, now);
+            const todayUtc = parseIsoDateToUtc(todayIso);
+            if (todayUtc && quote.checkInDate < todayUtc) {
+              return { error: 'Check-in date is now in the past; please request a new quote' };
+            }
 
-        if (!quote.roomIsActive) {
-          return { error: 'Room type is no longer available' };
-        }
+            if (!quote.roomIsActive) {
+              return { error: 'Room type is no longer available' };
+            }
 
-        // Atomic upsert also acquires a row lock on this guest for the duration of tx.
-        const upsertedGuests = await tx.$queryRaw<Array<{ id: string }>>`
+            // Atomic upsert also acquires a row lock on this guest for the duration of tx.
+            const upsertedGuests = await tx.$queryRaw<Array<{ id: string }>>`
           INSERT INTO "Guest" (id, "hotelId", name, phone, "createdAt", "updatedAt")
           VALUES (gen_random_uuid(), ${hotel.id}::uuid, ${input.name}, ${input.phone}, NOW(), NOW())
           ON CONFLICT ("hotelId", phone)
           DO UPDATE SET name = EXCLUDED.name, "updatedAt" = NOW()
           RETURNING id
         `;
-        const guest = upsertedGuests[0];
-        if (!guest) {
-          throw new Error('Failed to upsert guest record');
-        }
+            const guest = upsertedGuests[0];
+            if (!guest) {
+              throw new Error('Failed to upsert guest record');
+            }
 
-        // Release any expired holds inside the transaction before checking overlap and inventory.
-        const releaseResult = await releaseExpiredBookingHolds(tx, hotel.id, now);
-        alertsToDispatch.push(...releaseResult.createdAlertIds);
+            // Release any expired holds inside the transaction before checking overlap and inventory.
+            const releaseResult = await releaseExpiredBookingHolds(tx, hotel.id, now);
+            alertsToDispatch.push(...releaseResult.createdAlertIds);
 
-        const checkOutDate = addUtcDays(quote.checkInDate, quote.nights);
-        const overlappingBooking = await tx.booking.findFirst({
-          where: {
-            hotelId: hotel.id,
-            guestId: guest.id,
-            roomTypeId: quote.roomTypeId,
-            status: { notIn: ['CANCELLED', 'EXPIRED'] },
-            checkInDate: { lt: checkOutDate },
-            checkOutDate: { gt: quote.checkInDate },
-          },
-          select: { id: true },
-        });
-
-        if (overlappingBooking) {
-          const dupDetails = `Duplicate stay request via quote ${quote.quoteCode} for ${String(quote.roomsCount)} ${quote.roomName} room(s) from ${formatUtcDateIso(quote.checkInDate)} for ${String(quote.nights)} night(s).`;
-          const handoff = await tx.handoff.create({
-            data: {
-              hotelId: hotel.id,
-              guestId: guest.id,
-              bookingId: overlappingBooking.id,
-              category: 'duplicate_booking',
-              priority: 'NORMAL',
-              status: 'OPEN',
-              details: dupDetails,
-              callerName: input.name,
-              callerPhone: input.phone,
-              metadata: {
-                quote_id: quote.quoteCode,
-                room: quote.roomCode,
-                check_in_date: formatUtcDateIso(quote.checkInDate),
-                nights: quote.nights,
-                rooms: quote.roomsCount,
-                guests: quote.guestsCount,
+            const checkOutDate = addUtcDays(quote.checkInDate, quote.nights);
+            const overlappingBooking = await tx.booking.findFirst({
+              where: {
+                hotelId: hotel.id,
+                guestId: guest.id,
+                roomTypeId: quote.roomTypeId,
+                status: { notIn: ['CANCELLED', 'EXPIRED'] },
+                checkInDate: { lt: checkOutDate },
+                checkOutDate: { gt: quote.checkInDate },
               },
-            },
-          });
+              select: { id: true },
+            });
 
-          const dupAlertId = await enqueueHandoffAlert(
-            tx,
-            {
-              hotelId: hotel.id,
-              hotelName: hotel.name,
-              recipientEmail: hotel.alertEmail,
-              handoffId: handoff.id,
-              category: 'duplicate_booking',
-              priority: 'NORMAL',
-              details: dupDetails,
-              callerPhone: input.phone,
-            },
-            now,
-          );
-          alertsToDispatch.push(dupAlertId);
+            if (overlappingBooking) {
+              const dupDetails = `Duplicate stay request via quote ${quote.quoteCode} for ${String(quote.roomsCount)} ${quote.roomName} room(s) from ${formatUtcDateIso(quote.checkInDate)} for ${String(quote.nights)} night(s).`;
+              const handoff = await tx.handoff.create({
+                data: {
+                  hotelId: hotel.id,
+                  guestId: guest.id,
+                  bookingId: overlappingBooking.id,
+                  category: 'duplicate_booking',
+                  priority: 'NORMAL',
+                  status: 'OPEN',
+                  details: dupDetails,
+                  callerName: input.name,
+                  callerPhone: input.phone,
+                  metadata: {
+                    quote_id: quote.quoteCode,
+                    room: quote.roomCode,
+                    check_in_date: formatUtcDateIso(quote.checkInDate),
+                    nights: quote.nights,
+                    rooms: quote.roomsCount,
+                    guests: quote.guestsCount,
+                  },
+                },
+              });
 
-          // Never return the existing booking_ref or any existing booking details on a separate quote.
-          return {
-            duplicate: true,
-            saved: false,
-            handoff: true,
-            handoff_id: handoff.id,
-            error: 'An active request already exists for these dates; passed to staff',
-            say: 'We already have a request under your number for these dates, NOT confirmed. Passed to the team and they will call you back.',
-          };
-        }
+              const dupAlertId = await enqueueHandoffAlert(
+                tx,
+                {
+                  hotelId: hotel.id,
+                  hotelName: hotel.name,
+                  recipientEmail: hotel.alertEmail,
+                  handoffId: handoff.id,
+                  category: 'duplicate_booking',
+                  priority: 'NORMAL',
+                  details: dupDetails,
+                  callerPhone: input.phone,
+                },
+                now,
+              );
+              alertsToDispatch.push(dupAlertId);
 
-        const stayDates = getStayDates(quote.checkInDate, quote.nights);
-        const dateSqlList = Prisma.join(
-          stayDates.map((date) => Prisma.sql`${formatUtcDateIso(date)}::date`),
-        );
+              // Never return the existing booking_ref or any existing booking details on a separate quote.
+              return {
+                duplicate: true,
+                saved: false,
+                handoff: true,
+                handoff_id: handoff.id,
+                error: 'An active request already exists for these dates; passed to staff',
+                say: 'We already have a request under your number for these dates, NOT confirmed. Passed to the team and they will call you back.',
+              };
+            }
 
-        let lockedNights = await tx.$queryRaw<LockedInventoryRow[]>`
+            const stayDates = getStayDates(quote.checkInDate, quote.nights);
+            const dateSqlList = Prisma.join(
+              stayDates.map((date) => Prisma.sql`${formatUtcDateIso(date)}::date`),
+            );
+
+            let lockedNights = await tx.$queryRaw<LockedInventoryRow[]>`
           SELECT id, date, "totalRooms", "bookedRooms", "isClosed"
           FROM "RoomDailyInventory"
           WHERE "hotelId" = ${hotel.id}::uuid
@@ -506,27 +597,27 @@ export function createBookingsService(
           FOR UPDATE
         `;
 
-        if (lockedNights.length < stayDates.length) {
-          const existingIsoSet = new Set(lockedNights.map((row) => formatUtcDateIso(row.date)));
-          const missingDates = stayDates.filter(
-            (date) => !existingIsoSet.has(formatUtcDateIso(date)),
-          );
-          if (missingDates.length > 0) {
-            await tx.roomDailyInventory.createMany({
-              data: missingDates.map((date) => ({
-                hotelId: hotel.id,
-                roomTypeId: quote.roomTypeId,
-                date,
-                totalRooms: quote.roomTotalRooms,
-                bookedRooms: 0,
-                ratePaise: quote.roomBaseRatePaise,
-                floorRatePaise: quote.roomFloorRatePaise,
-                stepPaise: quote.roomBargainStepPaise,
-              })),
-              skipDuplicates: true,
-            });
+            if (lockedNights.length < stayDates.length) {
+              const existingIsoSet = new Set(lockedNights.map((row) => formatUtcDateIso(row.date)));
+              const missingDates = stayDates.filter(
+                (date) => !existingIsoSet.has(formatUtcDateIso(date)),
+              );
+              if (missingDates.length > 0) {
+                await tx.roomDailyInventory.createMany({
+                  data: missingDates.map((date) => ({
+                    hotelId: hotel.id,
+                    roomTypeId: quote.roomTypeId,
+                    date,
+                    totalRooms: quote.roomTotalRooms,
+                    bookedRooms: 0,
+                    ratePaise: quote.roomBaseRatePaise,
+                    floorRatePaise: quote.roomFloorRatePaise,
+                    stepPaise: quote.roomBargainStepPaise,
+                  })),
+                  skipDuplicates: true,
+                });
 
-            lockedNights = await tx.$queryRaw<LockedInventoryRow[]>`
+                lockedNights = await tx.$queryRaw<LockedInventoryRow[]>`
               SELECT id, date, "totalRooms", "bookedRooms", "isClosed"
               FROM "RoomDailyInventory"
               WHERE "hotelId" = ${hotel.id}::uuid
@@ -535,88 +626,102 @@ export function createBookingsService(
               ORDER BY date ASC
               FOR UPDATE
             `;
-          }
-        }
+              }
+            }
 
-        const hasAvailability =
-          lockedNights.length === stayDates.length &&
-          lockedNights.every(
-            (night) => !night.isClosed && night.totalRooms - night.bookedRooms >= quote.roomsCount,
-          );
+            const hasAvailability =
+              lockedNights.length === stayDates.length &&
+              lockedNights.every(
+                (night) =>
+                  !night.isClosed && night.totalRooms - night.bookedRooms >= quote.roomsCount,
+              );
 
-        if (!hasAvailability) {
-          return {
-            available: false,
-            error: 'Selected dates no longer have enough rooms available',
-            say: `Sorry, ${String(quote.roomsCount)} ${quote.roomName} room(s) are no longer available for those dates.`,
-          };
-        }
+            if (!hasAvailability) {
+              return {
+                available: false,
+                error: 'Selected dates no longer have enough rooms available',
+                say: `Sorry, ${String(quote.roomsCount)} ${quote.roomName} room(s) are no longer available for those dates.`,
+              };
+            }
 
-        const holdMinutes = Math.max(1, hotel.bookingHoldMinutes);
-        const holdExpiresAt = new Date(now.getTime() + holdMinutes * 60_000);
-        const bookingRef = `BK-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+            const holdMinutes = Math.max(1, hotel.bookingHoldMinutes);
+            const holdExpiresAt = new Date(now.getTime() + holdMinutes * 60_000);
+            const bookingRef = await allocateUniqueBookingRef(tx, nextBookingRef);
 
-        await Promise.all([
-          tx.roomDailyInventory.updateMany({
-            where: {
-              id: { in: lockedNights.map((night) => night.id) },
-            },
-            data: {
-              bookedRooms: { increment: quote.roomsCount },
-            },
-          }),
-          tx.quote.update({
-            where: { id: quote.id },
-            data: { status: 'USED' },
-          }),
-          tx.booking.create({
-            data: {
-              bookingRef,
-              hotelId: hotel.id,
-              guestId: guest.id,
-              quoteId: quote.id,
-              roomTypeId: quote.roomTypeId,
-              checkInDate: quote.checkInDate,
-              checkOutDate,
-              nights: quote.nights,
-              guestsCount: quote.guestsCount,
-              roomsCount: quote.roomsCount,
-              ratePerNightPaise: quote.quotedRatePaise,
-              totalBeforeTaxPaise: quote.totalBeforeTaxPaise,
-              taxPaise: quote.taxPaise,
-              totalAmountPaise: quote.totalAmountPaise,
+            await Promise.all([
+              tx.roomDailyInventory.updateMany({
+                where: {
+                  id: { in: lockedNights.map((night) => night.id) },
+                },
+                data: {
+                  bookedRooms: { increment: quote.roomsCount },
+                },
+              }),
+              tx.quote.update({
+                where: { id: quote.id },
+                data: { status: 'USED' },
+              }),
+              tx.booking.create({
+                data: {
+                  bookingRef,
+                  hotelId: hotel.id,
+                  guestId: guest.id,
+                  quoteId: quote.id,
+                  roomTypeId: quote.roomTypeId,
+                  checkInDate: quote.checkInDate,
+                  checkOutDate,
+                  nights: quote.nights,
+                  guestsCount: quote.guestsCount,
+                  roomsCount: quote.roomsCount,
+                  ratePerNightPaise: quote.quotedRatePaise,
+                  totalBeforeTaxPaise: quote.totalBeforeTaxPaise,
+                  taxPaise: quote.taxPaise,
+                  totalAmountPaise: quote.totalAmountPaise,
+                  status: 'REQUESTED',
+                  holdExpiresAt,
+                },
+              }),
+            ]);
+
+            const taxConfigured =
+              hotel.taxEnabled && hotel.taxRateBps !== null && hotel.taxRateBps > 0;
+
+            return {
+              saved: true,
+              booking_ref: bookingRef,
               status: 'REQUESTED',
-              holdExpiresAt,
-            },
-          }),
-        ]);
+              room: quote.roomCode,
+              room_name: quote.roomName,
+              check_in_date: formatUtcDateIso(quote.checkInDate),
+              check_out_date: formatUtcDateIso(checkOutDate),
+              nights: quote.nights,
+              rooms: quote.roomsCount,
+              guests: quote.guestsCount,
+              rate_per_night: paiseToRupees(quote.quotedRatePaise),
+              subtotal: paiseToRupees(quote.totalBeforeTaxPaise),
+              tax_configured: taxConfigured,
+              tax_label: taxConfigured ? (hotel.taxLabel ?? 'Tax') : null,
+              tax_inclusive: taxConfigured ? hotel.taxInclusive : false,
+              tax_amount: paiseToRupees(quote.taxPaise),
+              total_amount: paiseToRupees(quote.totalAmountPaise),
+              currency: 'INR',
+              hold_expires_at: holdExpiresAt.toISOString(),
+              booking_hold_minutes: holdMinutes,
+              say: `Booking request ${bookingRef} noted, NOT confirmed. Staff will send the booking link.`,
+            };
+          }, DEFAULT_TX_OPTIONS);
+          break;
+        } catch (err) {
+          if (txAttempt < MAX_BOOKING_TX_ATTEMPTS - 1 && isBookingRefUniqueConflict(err)) {
+            continue;
+          }
+          throw err;
+        }
+      }
 
-        const taxConfigured = hotel.taxEnabled && hotel.taxRateBps !== null && hotel.taxRateBps > 0;
-
-        return {
-          saved: true,
-          booking_ref: bookingRef,
-          status: 'REQUESTED',
-          room: quote.roomCode,
-          room_name: quote.roomName,
-          check_in_date: formatUtcDateIso(quote.checkInDate),
-          check_out_date: formatUtcDateIso(checkOutDate),
-          nights: quote.nights,
-          rooms: quote.roomsCount,
-          guests: quote.guestsCount,
-          rate_per_night: paiseToRupees(quote.quotedRatePaise),
-          subtotal: paiseToRupees(quote.totalBeforeTaxPaise),
-          tax_configured: taxConfigured,
-          tax_label: taxConfigured ? (hotel.taxLabel ?? 'Tax') : null,
-          tax_inclusive: taxConfigured ? hotel.taxInclusive : false,
-          tax_amount: paiseToRupees(quote.taxPaise),
-          total_amount: paiseToRupees(quote.totalAmountPaise),
-          currency: 'INR',
-          hold_expires_at: holdExpiresAt.toISOString(),
-          booking_hold_minutes: holdMinutes,
-          say: `Booking request ${bookingRef} noted, NOT confirmed. Staff will send the booking link.`,
-        };
-      }, DEFAULT_TX_OPTIONS);
+      if (!response) {
+        throw new Error('Booking transaction failed to produce a response');
+      }
 
       options.alertsService?.dispatchAlertsBestEffort(alertsToDispatch);
       return response;
@@ -870,6 +975,7 @@ export function createBookingsService(
         const releaseResult = await releaseExpiredBookingHolds(tx, hotelId, now);
         alertsToDispatch.push(...releaseResult.createdAlertIds);
 
+        const refVariants = getBookingRefLookupVariants(trimmed);
         const rows = isUuid
           ? await tx.$queryRaw<Array<{ id: string; bookingRef: string; status: BookingStatus }>>`
               SELECT id, "bookingRef", status
@@ -880,7 +986,13 @@ export function createBookingsService(
           : await tx.$queryRaw<Array<{ id: string; bookingRef: string; status: BookingStatus }>>`
               SELECT id, "bookingRef", status
               FROM "Booking"
-              WHERE "hotelId" = ${hotelId}::uuid AND "bookingRef" = ${trimmed.toUpperCase()}
+              WHERE "hotelId" = ${hotelId}::uuid
+                AND (
+                  "bookingRef" IN (${Prisma.join(refVariants.exactCandidates)})
+                  OR UPPER(REPLACE(REPLACE("bookingRef", '-', ''), ' ', '')) IN (${Prisma.join(refVariants.compactCandidates)})
+                )
+              ORDER BY "createdAt" DESC
+              LIMIT 1
               FOR UPDATE
             `;
 
