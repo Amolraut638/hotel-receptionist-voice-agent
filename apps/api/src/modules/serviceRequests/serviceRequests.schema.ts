@@ -1,19 +1,10 @@
 import { z } from 'zod';
 import { normalizeIndianPhone } from '../../lib/phone';
-import { emptyToUndefined } from '../../lib/validation';
-
-const optionalPhoneField = z
-  .string()
-  .trim()
-  .optional()
-  .default('')
-  .transform((val) => {
-    if (val === '') return '';
-    return normalizeIndianPhone(val);
-  })
-  .refine((val): val is string => val !== null, {
-    message: 'Valid 10 digit Indian phone required when phone is provided',
-  });
+import {
+  emptyToUndefined,
+  optionalIndianPhoneField,
+  optionalTextField,
+} from '../../lib/validation';
 
 const requiredPhoneField = z
   .string()
@@ -34,9 +25,9 @@ const optionalDateField = emptyToUndefined(
 export const housekeepingSchema = z
   .object({
     details: z.string().trim().min(2).max(1000),
-    room_no: z.string().trim().max(20).optional().default(''),
-    name: z.string().trim().max(120).optional().default(''),
-    phone: optionalPhoneField,
+    room_no: optionalTextField(20),
+    name: optionalTextField(120),
+    phone: optionalIndianPhoneField,
   })
   .refine((data) => data.room_no.length > 0 || data.phone.length > 0, {
     message: 'Please provide room_no or phone number',
@@ -47,10 +38,10 @@ export const wakeupCallSchema = z
   .object({
     wake_time: z.string().trim().min(2).max(40),
     date: optionalDateField,
-    room_no: z.string().trim().max(20).optional().default(''),
-    name: z.string().trim().max(120).optional().default(''),
-    phone: optionalPhoneField,
-    details: z.string().trim().max(500).optional().default(''),
+    room_no: optionalTextField(20),
+    name: optionalTextField(120),
+    phone: optionalIndianPhoneField,
+    details: optionalTextField(500),
   })
   .refine((data) => data.room_no.length > 0 || data.phone.length > 0, {
     message: 'Please provide room_no or phone number',
@@ -66,8 +57,8 @@ export const restaurantSchema = z.object({
   party_size: z.coerce.number().int().min(1).max(50),
   name: z.string().trim().min(1).max(120),
   phone: requiredPhoneField,
-  room_no: z.string().trim().max(20).optional().default(''),
-  details: z.string().trim().max(500).optional().default(''),
+  room_no: optionalTextField(20),
+  details: optionalTextField(500),
 });
 
 export const taxiSchema = z.object({
@@ -78,16 +69,16 @@ export const taxiSchema = z.object({
   passengers: emptyToUndefined(z.coerce.number().int().min(1).max(20).optional().default(1)),
   name: z.string().trim().min(1).max(120),
   phone: requiredPhoneField,
-  room_no: z.string().trim().max(20).optional().default(''),
-  details: z.string().trim().max(500).optional().default(''),
+  room_no: optionalTextField(20),
+  details: optionalTextField(500),
 });
 
 export const complaintSchema = z.object({
   details: z.string().trim().min(3).max(2000),
   category: emptyToUndefined(z.string().trim().max(60).optional().default('general')),
-  name: z.string().trim().max(120).optional().default(''),
-  phone: optionalPhoneField,
-  room_no: z.string().trim().max(20).optional().default(''),
+  name: optionalTextField(120),
+  phone: optionalIndianPhoneField,
+  room_no: optionalTextField(20),
 });
 
 export type HousekeepingInput = z.infer<typeof housekeepingSchema>;

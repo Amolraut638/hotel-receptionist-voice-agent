@@ -15,7 +15,7 @@
       },
       "reason": {
         "type": "string",
-        "description": "Reason for cancellation if provided by the caller."
+        "description": "Optional reason for cancellation if provided by the caller. Pass \"\" if not mentioned."
       }
     },
     "required": ["booking_ref", "phone"]

@@ -19,15 +19,15 @@
       },
       "requested_check_in_date": {
         "type": "string",
-        "description": "Optional new check-in date in YYYY-MM-DD format."
+        "description": "Optional new check-in date in YYYY-MM-DD format. Pass \"\" if not specified."
       },
       "requested_nights": {
         "type": "integer",
-        "description": "Optional new number of nights."
+        "description": "Optional new number of nights. Pass \"\" if not specified."
       },
       "requested_rooms": {
         "type": "integer",
-        "description": "Optional new number of rooms."
+        "description": "Optional new number of rooms. Pass \"\" if not specified."
       }
     },
     "required": ["booking_ref", "phone", "details"]

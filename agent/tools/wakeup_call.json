@@ -11,23 +11,23 @@
       },
       "date": {
         "type": "string",
-        "description": "Optional date in YYYY-MM-DD format (defaults to today in hotel timezone)."
+        "description": "Optional date in YYYY-MM-DD format (defaults to today in hotel timezone). Pass \"\" if not specified."
       },
       "room_no": {
         "type": "string",
-        "description": "Guest's room number."
+        "description": "Guest's room number if provided. Pass \"\" if phone is provided instead."
       },
       "name": {
         "type": "string",
-        "description": "Guest's name."
+        "description": "Optional guest's name. Pass \"\" if not provided."
       },
       "phone": {
         "type": "string",
-        "description": "Guest's 10-digit Indian phone number."
+        "description": "Guest's 10-digit Indian phone number if room_no is not provided. Pass \"\" otherwise."
       },
       "details": {
         "type": "string",
-        "description": "Any extra notes for the wake-up call."
+        "description": "Optional extra notes for the wake-up call. Pass \"\" if none."
       }
     },
     "required": ["wake_time"]

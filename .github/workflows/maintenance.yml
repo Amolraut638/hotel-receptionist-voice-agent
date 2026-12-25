@@ -1,10 +1,8 @@
-name: Scheduled Maintenance (Holds & Staff Alerts)
+name: Manual Maintenance Trigger
 
+# cron-job.org triggers POST /internal/maintenance every 10 minutes; GitHub schedule is disabled
+# to avoid duplicate runs and redundant Neon Free compute wake-ups.
 on:
-  schedule:
-    # Odd minutes avoid top-of-hour GitHub Actions queue spikes.
-    # Every 30 minutes stays within GitHub Free's 2,000 private-repo minutes/month.
-    - cron: '7,37 * * * *'
   workflow_dispatch:
 
 jobs:

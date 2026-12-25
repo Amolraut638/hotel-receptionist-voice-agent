@@ -5,15 +5,15 @@ Production-oriented cloud TypeScript/Express/Neon Postgres backend for an AI voi
 ## Cloud Architecture
 
 - **Database**: Neon Serverless Postgres in Singapore (`aws-ap-southeast-1`) using pooled connections (`DATABASE_URL`) at runtime and direct unpooled connections (`DIRECT_URL`) for Prisma migrations, plus a separate Neon branch (`TEST_DATABASE_URL`) for automated tests
-- **API Hosting** (Step 7): Render (Singapore region), stateless with zero server-disk data storage
+- **API Hosting** (Step 7): Render Web Service in Singapore ([render.yaml](file:///c:/Users/ASUS/Downloads/hotel-receptionist/render.yaml)), stateless with zero server-disk data storage; runs `prisma migrate deploy` on deploy (never auto-seeds or resets production data)
 - **Staff Email Alerts** (Step 6): Resend HTTP API (`POST https://api.resend.com/emails`) with transactional DB outbox (`StaffAlert`), priority subjects, minimal PII, idempotency keys, and exponential backoff retries
-- **Scheduled Maintenance**: `POST /internal/maintenance` (protected by `x-maintenance-secret`), triggered via [maintenance.yml](file:///c:/Users/ASUS/Downloads/hotel-receptionist/.github/workflows/maintenance.yml) or `cron-job.org` / Render Cron Jobs (see [maintenance.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/docs/maintenance.md))
+- **Scheduled Maintenance**: `POST /internal/maintenance` (protected by `x-maintenance-secret`), triggered every 10 minutes via `cron-job.org` (GitHub Actions schedule disabled in [maintenance.yml](file:///c:/Users/ASUS/Downloads/hotel-receptionist/.github/workflows/maintenance.yml); see [maintenance.md](file:///c:/Users/ASUS/Downloads/hotel-receptionist/docs/maintenance.md) for Neon compute math)
 - **Staff Dashboard** (Step 8): Vercel (React)
 
-## Current Working Features (Step 6)
+## Current Working Features (Step 7 Prep)
 
 - Strict TypeScript + Express API (`apps/api`) backed entirely by Neon Postgres (zero server-disk storage)
-- `GET /health` database readiness check and per-hotel `x-api-key` authentication verified against `Hotel.apiKeyHash` (SHA-256)
+- `GET /health` stateless liveness probe (keeps Render's health monitor from holding Neon compute awake), `GET /health/db` Postgres check, and per-hotel `x-api-key` authentication verified against `Hotel.apiKeyHash` (SHA-256)
 - **Quotes, Bargaining & Bookings**:
   - `POST /quote`: IST / hotel-timezone date validation, date-wise `RoomDailyInventory`, configurable hotel tax calculation, and mandatory contact capture for >5 room group-booking handoffs
   - `POST /bargain`: transactional step-down toward date-wise floor rate (never exposed to AI, max 5 rounds, 30-min TTL)

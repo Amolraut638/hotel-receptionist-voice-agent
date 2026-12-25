@@ -11,11 +11,11 @@
       },
       "name": {
         "type": "string",
-        "description": "Caller name if known."
+        "description": "Optional caller name if known. Pass \"\" if not provided."
       },
       "phone": {
         "type": "string",
-        "description": "Caller 10-digit Indian phone number if known."
+        "description": "Optional caller 10-digit Indian phone number if known. Pass \"\" if not provided."
       }
     },
     "required": ["question"]

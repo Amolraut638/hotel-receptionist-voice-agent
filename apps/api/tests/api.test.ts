@@ -472,12 +472,16 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
       expect(testUrl).not.toBe(process.env.DIRECT_URL);
     });
 
-    it('serves GET /health without auth and rejects missing/wrong API keys', async () => {
+    it('serves GET /health (DB-free) and GET /health/db without auth and rejects missing/wrong API keys', async () => {
       const { app: testApp } = requireApp();
 
       const health = await request(testApp).get('/health');
       expect(health.status).toBe(200);
       expect(health.body).toEqual({ ok: true });
+
+      const healthDb = await request(testApp).get('/health/db');
+      expect(healthDb.status).toBe(200);
+      expect(healthDb.body).toEqual({ ok: true, db: 'ok' });
 
       const missing = await request(testApp).post('/quote').send({});
       expect(missing.status).toBe(401);
@@ -1641,11 +1645,82 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
       }
 
       const prompt = fs.readFileSync(path.join(repoRoot, 'agent', 'prompt.md'), 'utf8');
+      expect(prompt).toContain('{{current_date}}');
+      expect(prompt).not.toMatch(/(?<!\{)\{current_date\}(?!\})/);
       expect(prompt).toContain('Asia/Kolkata');
       expect(prompt).toContain('"kal"');
       expect(prompt).toContain('room type');
       expect(prompt).toContain('hotel_faq');
       expect(prompt).toContain('112');
+    });
+
+    it('normalizes Bolna %(param)s placeholders, "None", null, and stringified numbers on optional fields', async () => {
+      const { app: testApp, alertsService: alerts } = requireApp();
+
+      const faqRes = await request(testApp).post('/faq').set('x-api-key', hotelAKey).send({
+        question: 'What are breakfast timings?',
+        name: '%(name)s',
+        phone: null,
+      });
+      expect(faqRes.status).toBe(200);
+      expect((faqRes.body as { found: boolean }).found).toBe(true);
+
+      const quoteRes = await request(testApp).post('/quote').set('x-api-key', hotelAKey).send({
+        room: 'deluxe',
+        date: '2026-12-27',
+        nights: '2',
+        guests: '2',
+        rooms: '1',
+        name: 'None',
+        phone: '%(phone)s',
+      });
+      expect(quoteRes.status).toBe(200);
+      expect((quoteRes.body as { quote_id?: string }).quote_id).toBeTruthy();
+
+      const hkRes = await request(testApp)
+        .post('/requests/housekeeping')
+        .set('x-api-key', hotelAKey)
+        .send({
+          details: 'Need extra water bottles',
+          room_no: '205',
+          name: '%(name)s',
+          phone: '%(phone)s',
+        });
+      expect(hkRes.status).toBe(200);
+      expect((hkRes.body as { saved?: boolean }).saved).toBe(true);
+
+      const taxiRes = await request(testApp)
+        .post('/requests/taxi')
+        .set('x-api-key', hotelAKey)
+        .send({
+          pickup_time: '07:30 AM',
+          destination: 'Airport',
+          date: '%(date)s',
+          pickup_location: 'None',
+          passengers: null,
+          name: 'Riya',
+          phone: '9822223333',
+          room_no: '%(room_no)s',
+          details: '',
+        });
+      expect(taxiRes.status).toBe(200);
+      expect((taxiRes.body as { saved?: boolean }).saved).toBe(true);
+
+      const changeValidationRes = await request(testApp)
+        .post('/booking/change')
+        .set('x-api-key', hotelAKey)
+        .send({
+          booking_ref: 'BK-NOPE999',
+          phone: '9822223333',
+          details: 'Move check-in date',
+          requested_check_in_date: '%(requested_check_in_date)s',
+          requested_nights: null,
+          requested_rooms: 'None',
+        });
+      expect(changeValidationRes.status).toBe(200);
+      expect(changeValidationRes.body).toMatchObject({ verified: false });
+
+      await alerts.waitForIdle();
     });
   });
 

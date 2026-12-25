@@ -15,15 +15,15 @@
       },
       "date": {
         "type": "string",
-        "description": "Optional pickup date in YYYY-MM-DD format (defaults to today)."
+        "description": "Optional pickup date in YYYY-MM-DD format (defaults to today). Pass \"\" if not specified."
       },
       "pickup_location": {
         "type": "string",
-        "description": "Pickup point (defaults to Hotel lobby)."
+        "description": "Optional pickup point (defaults to Hotel lobby). Pass \"\" if not specified."
       },
       "passengers": {
         "type": "integer",
-        "description": "Number of passengers."
+        "description": "Optional number of passengers (defaults to 1). Pass \"\" if not specified."
       },
       "name": {
         "type": "string",
@@ -35,11 +35,11 @@
       },
       "room_no": {
         "type": "string",
-        "description": "Optional room number."
+        "description": "Optional room number. Pass \"\" if not provided."
       },
       "details": {
         "type": "string",
-        "description": "Optional flight/train number or vehicle preference."
+        "description": "Optional flight/train number or vehicle preference. Pass \"\" if none."
       }
     },
     "required": ["pickup_time", "destination", "name", "phone"]

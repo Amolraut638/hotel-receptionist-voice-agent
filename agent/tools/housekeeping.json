@@ -11,15 +11,15 @@
       },
       "room_no": {
         "type": "string",
-        "description": "Guest's room number if staying at the hotel."
+        "description": "Guest's room number if staying at the hotel. Pass \"\" if not provided (phone is then required)."
       },
       "name": {
         "type": "string",
-        "description": "Guest's name if provided."
+        "description": "Optional guest's name if provided. Pass \"\" if not provided."
       },
       "phone": {
         "type": "string",
-        "description": "Guest's 10-digit Indian phone number."
+        "description": "Guest's 10-digit Indian phone number if room_no is not provided. Pass \"\" otherwise."
       }
     },
     "required": ["details"]

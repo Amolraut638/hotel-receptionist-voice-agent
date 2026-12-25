@@ -59,6 +59,8 @@ export function createApp(options: CreateAppOptions): Express {
   const app = express();
 
   app.disable('x-powered-by');
+  // Render runs behind one reverse proxy hop; needed so rate limiting tracks caller IPs.
+  app.set('trust proxy', 1);
 
   const emailSender =
     options.emailSender ??
@@ -79,11 +81,16 @@ export function createApp(options: CreateAppOptions): Express {
     ...(options.now ? { now: options.now } : {}),
   });
 
+  // Liveness stays DB-free so Render health polling does not prevent Neon 5m auto-suspend.
+  app.get('/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
+
   app.get(
-    '/health',
+    '/health/db',
     asyncRoute(async (_req, res) => {
       await options.prisma.$queryRaw`SELECT 1`;
-      res.status(200).json({ ok: true });
+      res.status(200).json({ ok: true, db: 'ok' });
     }),
   );
 

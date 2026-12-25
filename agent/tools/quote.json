@@ -27,11 +27,11 @@
       },
       "name": {
         "type": "string",
-        "description": "Caller name (required if rooms > 5 for group handoff)."
+        "description": "Caller name (required if rooms > 5 for group handoff; pass \"\" otherwise)."
       },
       "phone": {
         "type": "string",
-        "description": "10-digit Indian mobile number (required if rooms > 5 for group handoff)."
+        "description": "10-digit Indian mobile number (required if rooms > 5 for group handoff; pass \"\" otherwise)."
       }
     },
     "required": ["room", "date", "nights", "guests", "rooms"]

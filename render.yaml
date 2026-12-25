@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: hotel-receptionist-api
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: apps/api
+    autoDeployTrigger: commit
+    healthCheckPath: /health
+    # preDeployCommand requires a paid Render plan; migrate deploy runs after build succeeds (never auto-seeds or resets).
+    buildCommand: npm ci --include=dev && npx prisma generate && npm run build && npm run db:migrate:deploy
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        value: Hotel Receptionist <onboarding@resend.dev>
+      - key: MAINTENANCE_SECRET
+        sync: false

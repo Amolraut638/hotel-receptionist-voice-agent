@@ -11,19 +11,19 @@
       },
       "category": {
         "type": "string",
-        "description": "Optional category such as noise, cleanliness, billing, ac, or staff."
+        "description": "Optional category such as noise, cleanliness, billing, ac, or staff. Pass \"\" if not specified."
       },
       "name": {
         "type": "string",
-        "description": "Caller's name."
+        "description": "Optional caller's name. Pass \"\" if not provided."
       },
       "phone": {
         "type": "string",
-        "description": "Caller's 10-digit Indian phone number."
+        "description": "Optional caller's 10-digit Indian phone number. Pass \"\" if not provided."
       },
       "room_no": {
         "type": "string",
-        "description": "Room number if applicable."
+        "description": "Optional room number if applicable. Pass \"\" if not known."
       }
     },
     "required": ["details"]

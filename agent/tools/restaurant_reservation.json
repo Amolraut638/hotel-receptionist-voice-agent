@@ -27,11 +27,11 @@
       },
       "room_no": {
         "type": "string",
-        "description": "Optional room number if in-house guest."
+        "description": "Optional room number if in-house guest. Pass \"\" if not provided."
       },
       "details": {
         "type": "string",
-        "description": "Optional dietary or seating notes."
+        "description": "Optional dietary or seating notes. Pass \"\" if none."
       }
     },
     "required": ["date", "reservation_time", "party_size", "name", "phone"]
