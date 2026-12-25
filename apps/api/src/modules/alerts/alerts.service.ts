@@ -6,6 +6,7 @@ import {
   type StaffAlertStatus,
 } from '@prisma/client';
 import type { EmailSender } from '../../integrations/email/resend';
+import { formatDateTimeInTimeZone } from '../../lib/dates';
 import type { Logger } from '../../lib/logger';
 import { maskPhone, maskPhonesInText } from '../../lib/phone';
 
@@ -39,6 +40,23 @@ export interface ServiceRequestAlertInput {
   roomNumber?: string | null;
   requestedFor?: string | null;
   bookingRef?: string | null;
+}
+
+export interface BookingAlertInput {
+  hotelId: string;
+  hotelName: string;
+  hotelTimezone: string;
+  recipientEmail: string | null;
+  bookingId: string;
+  bookingRef: string;
+  roomName: string;
+  roomsCount: number;
+  checkInDateIso: string;
+  checkOutDateIso: string;
+  nights: number;
+  holdExpiresAt: Date;
+  holdMinutes: number;
+  callerPhone?: string | null;
 }
 
 interface ClaimedAlertRow {
@@ -110,6 +128,7 @@ function buildMinimizedBody(params: {
   roomNumber?: string | null;
   requestedFor?: string | null;
   bookingRef?: string | null;
+  holdExpiryText?: string | null;
 }): string {
   const lines = [
     `Hotel: ${params.hotelName}`,
@@ -119,6 +138,9 @@ function buildMinimizedBody(params: {
 
   if (params.bookingRef) {
     lines.push(`Booking Ref: ${params.bookingRef}`);
+  }
+  if (params.holdExpiryText) {
+    lines.push(`Hold Expires: ${params.holdExpiryText}`);
   }
   if (params.roomNumber) {
     lines.push(`Room: ${params.roomNumber}`);
@@ -139,6 +161,7 @@ function buildAlertData(params: {
   hotelId: string;
   hotelName: string;
   recipientEmail: string | null;
+  bookingId?: string;
   handoffId?: string;
   serviceRequestId?: string;
   sourceLabel: string;
@@ -148,6 +171,7 @@ function buildAlertData(params: {
   roomNumber?: string | null;
   requestedFor?: string | null;
   bookingRef?: string | null;
+  holdExpiryText?: string | null;
   now: Date;
 }) {
   const normalizedRecipient = params.recipientEmail?.trim() || null;
@@ -162,6 +186,7 @@ function buildAlertData(params: {
 
   return {
     hotelId: params.hotelId,
+    bookingId: params.bookingId ?? null,
     handoffId: params.handoffId ?? null,
     serviceRequestId: params.serviceRequestId ?? null,
     recipientEmail: normalizedRecipient,
@@ -220,6 +245,33 @@ export async function enqueueServiceRequestAlert(
       ...(input.roomNumber !== undefined ? { roomNumber: input.roomNumber } : {}),
       ...(input.requestedFor !== undefined ? { requestedFor: input.requestedFor } : {}),
       ...(input.bookingRef !== undefined ? { bookingRef: input.bookingRef } : {}),
+      now,
+    }),
+    select: { id: true },
+  });
+  return created.id;
+}
+
+export async function enqueueBookingAlert(
+  tx: Prisma.TransactionClient,
+  input: BookingAlertInput,
+  now: Date = new Date(),
+): Promise<string> {
+  const holdExpiryText = `${formatDateTimeInTimeZone(input.holdExpiresAt, input.hotelTimezone)} (${String(input.holdMinutes)} min)`;
+  const details = `Act before hold expires: ${String(input.roomsCount)} ${input.roomName} room(s), ${input.checkInDateIso} to ${input.checkOutDateIso} (${String(input.nights)} night(s)).`;
+
+  const created = await tx.staffAlert.create({
+    data: buildAlertData({
+      hotelId: input.hotelId,
+      hotelName: input.hotelName,
+      recipientEmail: input.recipientEmail,
+      bookingId: input.bookingId,
+      sourceLabel: 'Booking Request',
+      priority: 'HIGH',
+      details,
+      bookingRef: input.bookingRef,
+      holdExpiryText,
+      ...(input.callerPhone !== undefined ? { callerPhone: input.callerPhone } : {}),
       now,
     }),
     select: { id: true },

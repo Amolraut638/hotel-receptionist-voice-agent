@@ -2310,5 +2310,128 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         await alerts.waitForIdle();
       }
     });
+
+    it('sends one minimal-PII staff email alert with booking_ref and hold expiry when a booking request is saved without duplicate emails', async () => {
+      const { app: testApp, prisma: db, alertsService: alerts } = requireApp();
+      await alerts.waitForIdle();
+      capturedEmails = [];
+
+      let releaseEmailSend: (() => void) | undefined;
+      let emailFinished = false;
+      const emailGate = new Promise<void>((resolve) => {
+        releaseEmailSend = resolve;
+      });
+      emailBehavior = async () => {
+        await emailGate;
+        emailFinished = true;
+        return { ok: true, messageId: `booking-msg-${crypto.randomUUID().slice(0, 6)}` };
+      };
+
+      try {
+        const quoteRes = await request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'deluxe', date: '2027-04-18', nights: 2, guests: 2, rooms: 1 });
+        const quoteId = (quoteRes.body as { quote_id: string }).quote_id;
+
+        const bookRes = await request(testApp).post('/booking').set('x-api-key', hotelAKey).send({
+          quote_id: quoteId,
+          name: 'Rohan Kulkarni',
+          phone: '9855119988',
+        });
+
+        expect(bookRes.status).toBe(200);
+        expect(bookRes.body).toMatchObject({ saved: true, status: 'REQUESTED' });
+        // HTTP response returned BEFORE email delivery finished.
+        expect(emailFinished).toBe(false);
+
+        const bookingRef = (bookRes.body as { booking_ref: string }).booking_ref;
+        const bookingRow = await db.booking.findUniqueOrThrow({
+          where: { bookingRef },
+        });
+
+        const bookingAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { bookingId: bookingRow.id },
+        });
+        expect(bookingAlert.hotelId).toBe(hotelAId);
+        expect(bookingAlert.priority).toBe('HIGH');
+        expect(bookingAlert.subject).toBe(
+          `[HIGH PRIORITY] Step 4 Test Hotel A - Booking Request (${bookingRef})`,
+        );
+        expect(bookingAlert.bodyText).toContain(`Booking Ref: ${bookingRef}`);
+        expect(bookingAlert.bodyText).toContain('Hold Expires:');
+        expect(bookingAlert.bodyText).toContain('IST');
+        expect(bookingAlert.bodyText).toContain('(15 min)');
+        expect(bookingAlert.bodyText).toContain('******9988');
+        expect(bookingAlert.bodyText).not.toContain('9855119988');
+        expect(bookingAlert.bodyText).not.toContain('Rohan Kulkarni');
+
+        // Release mocked email delivery and ensure exactly one email is sent to Hotel A only.
+        releaseEmailSend?.();
+        await alerts.waitForIdle();
+        expect(emailFinished).toBe(true);
+
+        const sentAlert = await db.staffAlert.findUniqueOrThrow({
+          where: { id: bookingAlert.id },
+        });
+        expect(sentAlert.status).toBe('SENT');
+
+        const matchingSent = capturedEmails.filter(
+          (email) => email.idempotencyKey === `staff-alert-${bookingAlert.id}`,
+        );
+        expect(matchingSent).toHaveLength(1);
+        expect(matchingSent[0]?.to).toBe(`desk-a-${runSuffix}@sunrisetest.invalid`);
+        expect(matchingSent[0]?.subject).toContain(bookingRef);
+        expect(matchingSent[0]?.text).toContain('Hold Expires:');
+
+        // Same-quote retry must NOT create a second alert or send another email.
+        const retryBook = await request(testApp).post('/booking').set('x-api-key', hotelAKey).send({
+          quote_id: quoteId,
+          name: 'Rohan Kulkarni',
+          phone: '9855119988',
+        });
+        expect(retryBook.body).toMatchObject({
+          duplicate: true,
+          saved: false,
+          booking_ref: bookingRef,
+        });
+
+        await alerts.waitForIdle();
+        const extraMaint = await alerts.processPendingAlerts(clockNow);
+        expect(extraMaint.sent).toBe(0);
+        expect(
+          await db.staffAlert.count({
+            where: { bookingId: bookingRow.id },
+          }),
+        ).toBe(1);
+        expect(
+          capturedEmails.filter(
+            (email) => email.idempotencyKey === `staff-alert-${bookingAlert.id}`,
+          ),
+        ).toHaveLength(1);
+
+        // Database unique constraint also blocks duplicate alert rows for the same bookingId.
+        await expect(
+          db.staffAlert.create({
+            data: {
+              hotelId: hotelAId,
+              bookingId: bookingRow.id,
+              recipientEmail: `desk-a-${runSuffix}@sunrisetest.invalid`,
+              priority: 'HIGH',
+              subject: 'Duplicate test',
+              bodyText: 'Should fail unique index',
+            },
+          }),
+        ).rejects.toThrow();
+      } finally {
+        releaseEmailSend?.();
+        emailBehavior = () =>
+          Promise.resolve({
+            ok: true,
+            messageId: `mock-${crypto.randomUUID().slice(0, 8)}`,
+          });
+        await alerts.waitForIdle();
+      }
+    });
   });
 });

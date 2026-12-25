@@ -215,6 +215,7 @@ model Booking {
   roomType        RoomType         @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
   handoffs        Handoff[]
   serviceRequests ServiceRequest[]
+  staffAlert      StaffAlert?
 
   @@index([hotelId, bookingRef])
   @@index([hotelId, guestId])
@@ -291,6 +292,7 @@ model ServiceRequest {
 model StaffAlert {
   id                String           @id @default(uuid()) @db.Uuid
   hotelId           String           @db.Uuid
+  bookingId         String?          @unique @db.Uuid
   handoffId         String?          @unique @db.Uuid
   serviceRequestId  String?          @unique @db.Uuid
   recipientEmail    String?
@@ -309,6 +311,7 @@ model StaffAlert {
   updatedAt         DateTime         @updatedAt
 
   hotel          Hotel           @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  booking        Booking?        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   handoff        Handoff?        @relation(fields: [handoffId], references: [id], onDelete: Cascade)
   serviceRequest ServiceRequest? @relation(fields: [serviceRequestId], references: [id], onDelete: Cascade)
 

@@ -25,7 +25,7 @@ Production-oriented cloud TypeScript/Express/Neon Postgres backend for an AI voi
   - `POST /faq`: per-hotel `HotelFaq` + hotel/room facts lookup in Postgres; automatically hands off missing answers, `health` questions (`HIGH`), and emergencies (`URGENT` + dial `112`)
   - `POST /handoff`: general and priority-classified escalation
 - **Staff Email Alerts & Maintenance**:
-  - Every `Handoff` and `ServiceRequest` (including `expired_hold`) saves a `StaffAlert` row in the same DB transaction before non-blocking Resend delivery
+  - Every `Booking` request, `Handoff`, and `ServiceRequest` (including `expired_hold`) saves a deduplicated `StaffAlert` row in the same DB transaction before non-blocking Resend delivery
   - Subject lines mark `[URGENT]`, `[HIGH PRIORITY]`, or `[Action Needed]`; email bodies keep PII minimal (masked phones `******1234`, no raw numbers)
   - Concurrency-safe `FOR UPDATE SKIP LOCKED` claiming + `Idempotency-Key` + exponential backoff (up to 5 attempts)
   - `POST /internal/maintenance`: protected endpoint that releases expired holds across hotels and delivers pending/due alert retries

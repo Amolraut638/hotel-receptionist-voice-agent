@@ -40,6 +40,23 @@ export function getTodayIsoInTimeZone(timeZone: string, now: Date = new Date()):
   }).format(now);
 }
 
+export function formatDateTimeInTimeZone(date: Date, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone,
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZoneName: 'short',
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
 export interface StayDateValidationResult {
   valid: true;
   checkInDate: Date;

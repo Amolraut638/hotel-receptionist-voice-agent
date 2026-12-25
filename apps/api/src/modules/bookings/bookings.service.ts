@@ -14,6 +14,7 @@ import { DEFAULT_TX_OPTIONS } from '../../lib/prisma';
 import type { AuthenticatedHotel } from '../../middleware/auth';
 import {
   type AlertsService,
+  enqueueBookingAlert,
   enqueueHandoffAlert,
   enqueueServiceRequestAlert,
 } from '../alerts/alerts.service';
@@ -647,6 +648,9 @@ export function createBookingsService(
             const holdMinutes = Math.max(1, hotel.bookingHoldMinutes);
             const holdExpiresAt = new Date(now.getTime() + holdMinutes * 60_000);
             const bookingRef = await allocateUniqueBookingRef(tx, nextBookingRef);
+            const bookingId = crypto.randomUUID();
+            const checkInDateIso = formatUtcDateIso(quote.checkInDate);
+            const checkOutDateIso = formatUtcDateIso(checkOutDate);
 
             await Promise.all([
               tx.roomDailyInventory.updateMany({
@@ -663,6 +667,7 @@ export function createBookingsService(
               }),
               tx.booking.create({
                 data: {
+                  id: bookingId,
                   bookingRef,
                   hotelId: hotel.id,
                   guestId: guest.id,
@@ -683,6 +688,28 @@ export function createBookingsService(
               }),
             ]);
 
+            const bookingAlertId = await enqueueBookingAlert(
+              tx,
+              {
+                hotelId: hotel.id,
+                hotelName: hotel.name,
+                hotelTimezone: hotel.timezone,
+                recipientEmail: hotel.alertEmail,
+                bookingId,
+                bookingRef,
+                roomName: quote.roomName,
+                roomsCount: quote.roomsCount,
+                checkInDateIso,
+                checkOutDateIso,
+                nights: quote.nights,
+                holdExpiresAt,
+                holdMinutes,
+                callerPhone: input.phone,
+              },
+              now,
+            );
+            alertsToDispatch.push(bookingAlertId);
+
             const taxConfigured =
               hotel.taxEnabled && hotel.taxRateBps !== null && hotel.taxRateBps > 0;
 
@@ -692,8 +719,8 @@ export function createBookingsService(
               status: 'REQUESTED',
               room: quote.roomCode,
               room_name: quote.roomName,
-              check_in_date: formatUtcDateIso(quote.checkInDate),
-              check_out_date: formatUtcDateIso(checkOutDate),
+              check_in_date: checkInDateIso,
+              check_out_date: checkOutDateIso,
               nights: quote.nights,
               rooms: quote.roomsCount,
               guests: quote.guestsCount,
