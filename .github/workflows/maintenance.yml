@@ -1,7 +1,7 @@
 name: Manual Maintenance Trigger
 
-# cron-job.org triggers POST /internal/maintenance every 10 minutes; GitHub schedule is disabled
-# to avoid duplicate runs and redundant Neon Free compute wake-ups.
+# cron-job.org runs GET /health every 10m (DB-free Render keep-warm) and POST /internal/maintenance
+# every 30m (~30-31 CU-hours/mo on Neon Free). GitHub schedule stays disabled to avoid duplicate runs.
 on:
   workflow_dispatch:
 
