@@ -12,6 +12,7 @@ import {
   type EmailSendResult,
 } from '../src/integrations/email/resend';
 import { hashApiKey } from '../src/lib/apiKey';
+import { getBookingRefLookupVariants } from '../src/lib/bookingRef';
 import {
   formatUtcDateIso,
   getTodayIsoInTimeZone,
@@ -20,17 +21,18 @@ import {
 } from '../src/lib/dates';
 import { createLogger } from '../src/lib/logger';
 import { calculateStayTotals, paiseToRupees } from '../src/lib/money';
+import { hashPassword, verifyPassword } from '../src/lib/password';
 import { maskPhone, maskPhonesInText, normalizeIndianPhone } from '../src/lib/phone';
 import {
   assertSeparateTestDatabaseUrl,
   createPrismaClient,
   wakePrismaClient,
 } from '../src/lib/prisma';
+import { parseCookieHeader } from '../src/middleware/staffAuth';
 import { type AlertsService, createAlertsService } from '../src/modules/alerts/alerts.service';
-import { getBookingRefLookupVariants } from '../src/lib/bookingRef';
 import { releaseExpiredBookingHolds } from '../src/modules/bookings/bookingHolds';
-import { renderBolnaToolDefinition } from '../src/scripts/setupBolnaTools';
 import { createBookingsService } from '../src/modules/bookings/bookings.service';
+import { renderBolnaToolDefinition } from '../src/scripts/setupBolnaTools';
 
 describe('Unit helpers: dates, money/tax, phone, and env', () => {
   it('validates real calendar dates and IST boundaries without allowing past dates', () => {
@@ -245,6 +247,46 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
       ok: false,
       retryable: false,
     });
+  });
+
+  it('hashes and verifies staff passwords with scrypt, parses cookies, and enforces safe dashboard config', async () => {
+    const hash1 = await hashPassword('StrongPass!2026');
+    const hash2 = await hashPassword('StrongPass!2026');
+    expect(hash1).toMatch(/^scrypt\$16384\$8\$1\$/);
+    expect(hash1).not.toBe(hash2);
+    expect(await verifyPassword('StrongPass!2026', hash1)).toBe(true);
+    expect(await verifyPassword('WrongPass!2026', hash1)).toBe(false);
+    expect(await verifyPassword('StrongPass!2026', 'invalid-format')).toBe(false);
+
+    expect(parseCookieHeader('foo=bar; hr_staff_session=abc123; encoded=a%20b')).toEqual({
+      foo: 'bar',
+      hr_staff_session: 'abc123',
+      encoded: 'a b',
+    });
+
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const vercelConfig = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, 'apps', 'dashboard', 'vercel.json'), 'utf8'),
+    ) as { rewrites: Array<{ source: string; destination: string }> };
+    expect(vercelConfig.rewrites[0]).toEqual({
+      source: '/api/dashboard/:path*',
+      destination: 'https://hotel-receptionist-api.onrender.com/dashboard/:path*',
+    });
+    expect(vercelConfig.rewrites[1]).toEqual({
+      source: '/(.*)',
+      destination: '/index.html',
+    });
+
+    const dashboardSrcDir = path.join(repoRoot, 'apps', 'dashboard', 'src');
+    const walkFiles = (dir: string): string[] =>
+      fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const fullPath = path.join(dir, entry.name);
+        return entry.isDirectory() ? walkFiles(fullPath) : [fullPath];
+      });
+    for (const filePath of walkFiles(dashboardSrcDir)) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      expect(content).not.toMatch(/x-api-key|SEED_SUNRISE|SEED_HIMALAYAN|hotel-api-key/i);
+    }
   });
 });
 
@@ -1337,12 +1379,14 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         update: { name: 'Legacy Voice Guest' },
         create: { hotelId: hotelAId, name: 'Legacy Voice Guest', phone: '9866778899' },
       });
+      const legacyCode = `E${runSuffix.slice(0, 7).toUpperCase()}`;
+      const legacyRef = `BK-${legacyCode}`;
       await db.booking.create({
         data: {
           hotelId: hotelAId,
           guestId: legacyGuest.id,
           roomTypeId: hotelADeluxeId,
-          bookingRef: 'BK-E186E54A',
+          bookingRef: legacyRef,
           checkInDate: new Date('2027-04-01T00:00:00.000Z'),
           checkOutDate: new Date('2027-04-03T00:00:00.000Z'),
           nights: 2,
@@ -1356,19 +1400,22 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         },
       });
 
+      const legacyLower = legacyCode.toLowerCase();
+      const legacySplit = `${legacyLower.slice(0, 4)} ${legacyLower.slice(4)}`;
+
       const legacyWrongPhone = await request(testApp)
         .post('/booking/lookup')
         .set('x-api-key', hotelAKey)
-        .send({ booking_ref: 'e186 e54a', phone: '9800998877' });
+        .send({ booking_ref: legacySplit, phone: '9800998877' });
       expect(legacyWrongPhone.body).toMatchObject({ verified: false });
 
       const legacySpacesLookup = await request(testApp)
         .post('/booking/lookup')
         .set('x-api-key', hotelAKey)
-        .send({ booking_ref: 'bk e186 e54a', phone: '9866778899' });
+        .send({ booking_ref: `bk ${legacySplit}`, phone: '9866778899' });
       expect(legacySpacesLookup.body).toMatchObject({
         verified: true,
-        booking_ref: 'BK-E186E54A',
+        booking_ref: legacyRef,
         status: 'REQUESTED',
       });
 
@@ -1376,7 +1423,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         .post('/booking/change')
         .set('x-api-key', hotelAKey)
         .send({
-          booking_ref: 'e186-e54a',
+          booking_ref: `${legacyLower.slice(0, 4)}-${legacyLower.slice(4)}`,
           phone: '9866778899',
           details: 'Prefer late checkout if available',
         });
@@ -1384,14 +1431,14 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         verified: true,
         saved: true,
         request_type: 'BOOKING_CHANGE',
-        booking_ref: 'BK-E186E54A',
+        booking_ref: legacyRef,
       });
 
       const legacyNoBkCancel = await request(testApp)
         .post('/booking/cancel')
         .set('x-api-key', hotelAKey)
         .send({
-          booking_ref: 'e186e54a',
+          booking_ref: legacyLower,
           phone: '9866778899',
           reason: 'Trip rescheduled',
         });
@@ -1399,7 +1446,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         verified: true,
         saved: true,
         request_type: 'BOOKING_CANCELLATION',
-        booking_ref: 'BK-E186E54A',
+        booking_ref: legacyRef,
       });
 
       // 2. New 6-digit booking lookup with spaces/hyphens and accidental BK prefix, plus collision retry.
@@ -1444,7 +1491,11 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         .send({ room: 'deluxe', date: '2027-04-08', nights: 1, guests: 1, rooms: 1 });
       const hotelARecord = await db.hotel.findUniqueOrThrow({ where: { id: hotelAId } });
       let candidateIdx = 0;
-      const collisionCandidates = [sixDigitRef, sixDigitRef === '774411' ? '774422' : '774411'];
+      const freshFallbackRef = String(crypto.randomInt(100_000, 1_000_000));
+      const collisionCandidates = [
+        sixDigitRef,
+        freshFallbackRef === sixDigitRef ? '774422' : freshFallbackRef,
+      ];
       const customBookingsService = createBookingsService(db, {
         now: () => clockNow,
         generateBookingRef: () => {
@@ -1466,11 +1517,11 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
 
       // 3. Brute-force lockout cannot be bypassed by varying spacing/casing/missing BK prefix.
       const bruteVariants = [
-        'bk-e186e54a',
-        'e186e54a',
-        'bk e186 e54a',
-        'e 1 8 6-e 5 4 a',
-        'BKE186E54A',
+        `bk-${legacyLower}`,
+        legacyLower,
+        `bk ${legacySplit}`,
+        `${legacyLower.slice(0, 2)} ${legacyLower.slice(2, 4)}-${legacyLower.slice(4)}`,
+        `BK${legacyCode}`,
       ];
       for (let i = 0; i < bruteVariants.length; i += 1) {
         const res = await request(testApp)
@@ -1482,7 +1533,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
       const lockedLegacy = await request(testApp)
         .post('/booking/lookup')
         .set('x-api-key', hotelAKey)
-        .send({ booking_ref: 'e186 e54a', phone: '9866778899' });
+        .send({ booking_ref: legacySplit, phone: '9866778899' });
       expect(lockedLegacy.body).toMatchObject({ verified: false, rate_limited: true });
     });
 
@@ -2432,6 +2483,399 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
           });
         await alerts.waitForIdle();
       }
+    });
+  });
+
+  describe('Step 8 Part A: Staff authentication, per-hotel dashboard APIs, confirmation, and resolve workflows', () => {
+    it('hashes passwords, creates HttpOnly sessions, rate-limits brute force, blocks voice API keys, isolates hotels, confirms/expires holds safely, and resolves items', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      const staffAEmail = `staff-a-${runSuffix}@sunrisetest.invalid`;
+      const staffBEmail = `staff-b-${runSuffix}@pinetest.invalid`;
+      const staffPassA = `PassA-${runSuffix}!`;
+      const staffPassB = `PassB-${runSuffix}!`;
+
+      const [passHashA, passHashB] = await Promise.all([
+        hashPassword(staffPassA),
+        hashPassword(staffPassB),
+      ]);
+
+      await db.staffUser.createMany({
+        data: [
+          {
+            hotelId: hotelAId,
+            email: staffAEmail,
+            name: 'Staff A',
+            passwordHash: passHashA,
+            role: 'STAFF',
+          },
+          {
+            hotelId: hotelBId,
+            email: staffBEmail,
+            name: 'Staff B',
+            passwordHash: passHashB,
+            role: 'MANAGER',
+          },
+        ],
+      });
+
+      // 1. No public sign-up exists; unauthenticated calls and voice x-api-key must be rejected on dashboard APIs.
+      const signupAttempt = await request(testApp)
+        .post('/dashboard/auth/signup')
+        .send({ email: 'hacker@test.invalid', password: 'Password123!' });
+      expect([401, 404]).toContain(signupAttempt.status);
+
+      const dashboardEndpoints = [
+        { method: 'get' as const, path: '/dashboard/auth/me' },
+        { method: 'get' as const, path: '/dashboard/bookings' },
+        {
+          method: 'post' as const,
+          path: `/dashboard/bookings/${crypto.randomUUID()}/confirm`,
+        },
+        { method: 'get' as const, path: '/dashboard/handoffs' },
+        {
+          method: 'post' as const,
+          path: `/dashboard/handoffs/${crypto.randomUUID()}/resolve`,
+        },
+        { method: 'get' as const, path: '/dashboard/service-requests' },
+        {
+          method: 'post' as const,
+          path: `/dashboard/service-requests/${crypto.randomUUID()}/resolve`,
+        },
+      ];
+
+      for (const ep of dashboardEndpoints) {
+        const unauthRes = await request(testApp)[ep.method](ep.path);
+        expect(unauthRes.status).toBe(401);
+
+        const voiceKeyRes = await request(testApp)[ep.method](ep.path).set('x-api-key', hotelAKey);
+        expect(voiceKeyRes.status).toBe(401);
+      }
+
+      // 2. Create real bookings, handoffs, and service requests in both Hotel A and Hotel B via existing endpoints.
+      const [qA, qAExp, qB] = await Promise.all([
+        request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'deluxe', date: '2027-05-10', nights: 1, guests: 2, rooms: 1 }),
+        request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelAKey)
+          .send({ room: 'suite', date: '2027-05-12', nights: 1, guests: 2, rooms: 1 }),
+        request(testApp)
+          .post('/quote')
+          .set('x-api-key', hotelBKey)
+          .send({ room: 'cottage', date: '2027-05-10', nights: 1, guests: 2, rooms: 1 }),
+      ]);
+
+      const [bookA, bookAExp, bookB] = await Promise.all([
+        request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (qA.body as { quote_id: string }).quote_id,
+            name: 'Dashboard Guest A',
+            phone: '9855001101',
+          }),
+        request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelAKey)
+          .send({
+            quote_id: (qAExp.body as { quote_id: string }).quote_id,
+            name: 'Expiring Guest A',
+            phone: '9855001102',
+          }),
+        request(testApp)
+          .post('/booking')
+          .set('x-api-key', hotelBKey)
+          .send({
+            quote_id: (qB.body as { quote_id: string }).quote_id,
+            name: 'Dashboard Guest B',
+            phone: '9855002201',
+          }),
+      ]);
+
+      const bookARef = (bookA.body as { booking_ref: string }).booking_ref;
+      const bookAExpRef = (bookAExp.body as { booking_ref: string }).booking_ref;
+      const bookBRef = (bookB.body as { booking_ref: string }).booking_ref;
+
+      const [bookARow, bookAExpRow, bookBRow] = await Promise.all([
+        db.booking.findUniqueOrThrow({ where: { bookingRef: bookARef } }),
+        db.booking.findUniqueOrThrow({ where: { bookingRef: bookAExpRef } }),
+        db.booking.findUniqueOrThrow({ where: { bookingRef: bookBRef } }),
+      ]);
+
+      // Push only bookAExpRow into expiry slightly after clockNow, while keeping bookARow active via explicit future hold.
+      await db.booking.update({
+        where: { id: bookAExpRow.id },
+        data: { holdExpiresAt: new Date(clockNow.getTime() - 60_000) },
+      });
+
+      const [handoffA, handoffB, reqA, reqB] = await Promise.all([
+        request(testApp).post('/handoff').set('x-api-key', hotelAKey).send({
+          category: 'early_checkin',
+          details: 'Guest arriving at 9 AM (Hotel A)',
+          phone: '9855001101',
+        }),
+        request(testApp).post('/handoff').set('x-api-key', hotelBKey).send({
+          category: 'wedding',
+          details: 'Wedding lawn inquiry (Hotel B)',
+          phone: '9855002201',
+        }),
+        request(testApp).post('/requests/housekeeping').set('x-api-key', hotelAKey).send({
+          details: 'Send 2 extra pillows to Hotel A room 105',
+          room_no: '105',
+        }),
+        request(testApp).post('/requests/complaint').set('x-api-key', hotelBKey).send({
+          details: 'Hot water slow in Hotel B cottage 3',
+          room_no: '3',
+        }),
+      ]);
+
+      const handoffAId = (handoffA.body as { handoff_id: string }).handoff_id;
+      const handoffBId = (handoffB.body as { handoff_id: string }).handoff_id;
+      const reqAId = (reqA.body as { request_id: string }).request_id;
+      const reqBId = (reqB.body as { request_id: string }).request_id;
+
+      // 3. Invalid email and invalid password give identical 401; 5 failures trigger account lockout (429).
+      const unknownEmailRes = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: `nobody-${runSuffix}@test.invalid`, password: 'WrongPassword1!' });
+      const wrongPassRes = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffAEmail, password: 'WrongPassword1!' });
+      expect(unknownEmailRes.status).toBe(401);
+      expect(wrongPassRes.status).toBe(401);
+      expect(unknownEmailRes.body).toEqual(wrongPassRes.body);
+
+      for (let i = 0; i < 4; i += 1) {
+        const failRes = await request(testApp)
+          .post('/dashboard/auth/login')
+          .send({ email: staffBEmail, password: 'WrongPassword1!' });
+        expect(failRes.status).toBe(401);
+      }
+      const fifthFail = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffBEmail, password: 'WrongPassword1!' });
+      expect(fifthFail.status).toBe(429);
+
+      // Even the right password for Hotel B is now locked out until the lockout window passes.
+      const lockedOutRightPass = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffBEmail, password: staffPassB });
+      expect(lockedOutRightPass.status).toBe(429);
+
+      // Clear Staff B lock and verify IP rate limiter separately.
+      await db.loginAttempt.deleteMany({ where: { scopeKey: `email:${staffBEmail}` } });
+      const ipLimitedApp = createApp({
+        prisma: db,
+        logger: createLogger(true),
+        now: () => clockNow,
+        loginRateLimitMax: 2,
+      });
+      await request(ipLimitedApp)
+        .post('/dashboard/auth/login')
+        .send({ email: `ip1-${runSuffix}@test.invalid`, password: 'bad' });
+      await request(ipLimitedApp)
+        .post('/dashboard/auth/login')
+        .send({ email: `ip2-${runSuffix}@test.invalid`, password: 'bad' });
+      const ipBlocked = await request(ipLimitedApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffAEmail, password: staffPassA });
+      expect(ipBlocked.status).toBe(429);
+
+      // 4. Valid login on HTTPS / production issues HttpOnly + SameSite=Lax + Secure cookie and hashes DB session token.
+      const prodApp = createApp({
+        prisma: db,
+        logger: createLogger(true),
+        now: () => clockNow,
+        nodeEnv: 'production',
+      });
+      const loginRes = await request(prodApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffAEmail, password: staffPassA });
+      expect(loginRes.status).toBe(200);
+      expect(loginRes.body).toMatchObject({
+        authenticated: true,
+        user: { email: staffAEmail, name: 'Staff A', role: 'STAFF' },
+        hotel: { id: hotelAId },
+      });
+
+      const setCookies = loginRes.headers['set-cookie'] as string | string[] | undefined;
+      const rawCookieHeader: string | undefined = Array.isArray(setCookies)
+        ? setCookies[0]
+        : setCookies;
+      expect(rawCookieHeader).toBeTruthy();
+      expect(rawCookieHeader).toContain('hr_staff_session=');
+      expect(rawCookieHeader).toContain('HttpOnly');
+      expect(rawCookieHeader).toContain('SameSite=Lax');
+      expect(rawCookieHeader).toContain('Secure');
+
+      const cookiePair: string = (rawCookieHeader ?? '').split(';')[0] ?? '';
+      const rawToken: string = cookiePair.split('=')[1] ?? '';
+      const dbSession = await db.staffSession.findFirstOrThrow({
+        where: { hotelId: hotelAId, tokenHash: hashApiKey(rawToken) },
+      });
+      expect(dbSession.tokenHash).not.toBe(rawToken);
+
+      // Staff session cookie MUST NOT authenticate voice-agent endpoints.
+      const voiceWithCookie = await request(testApp)
+        .post('/quote')
+        .set('Cookie', cookiePair)
+        .send({ room: 'deluxe', date: '2027-05-10', nights: 1, guests: 2, rooms: 1 });
+      expect(voiceWithCookie.status).toBe(401);
+
+      // 5. Logged-in Hotel A staff sees ONLY Hotel A records (ignores spoofed hotelId query params).
+      const bookingsListRes = await request(testApp)
+        .get(`/dashboard/bookings?hotelId=${hotelBId}`)
+        .set('Cookie', cookiePair);
+      expect(bookingsListRes.status).toBe(200);
+      const listedBookings = (
+        bookingsListRes.body as {
+          bookings: Array<{
+            id: string;
+            booking_ref: string;
+            status: string;
+            hold_expires_at: string | null;
+          }>;
+        }
+      ).bookings;
+      expect(
+        listedBookings.some((b) => b.booking_ref === bookARef && b.hold_expires_at !== null),
+      ).toBe(true);
+      expect(listedBookings.some((b) => b.booking_ref === bookBRef)).toBe(false);
+      // Expired hold on Hotel A was safely released during dashboard load!
+      const listedExp = listedBookings.find((b) => b.id === bookAExpRow.id);
+      expect(listedExp?.status).toBe('EXPIRED');
+
+      const handoffsListRes = await request(testApp)
+        .get('/dashboard/handoffs')
+        .set('Cookie', cookiePair);
+      expect(handoffsListRes.status).toBe(200);
+      const listedHandoffs = (
+        handoffsListRes.body as {
+          handoffs: Array<{ id: string; category: string; priority: string; status: string }>;
+        }
+      ).handoffs;
+      expect(listedHandoffs.some((h) => h.id === handoffAId && h.priority === 'NORMAL')).toBe(true);
+      expect(listedHandoffs.some((h) => h.category === 'expired_hold')).toBe(true);
+      expect(listedHandoffs.some((h) => h.id === handoffBId)).toBe(false);
+
+      const reqListRes = await request(testApp)
+        .get('/dashboard/service-requests')
+        .set('Cookie', cookiePair);
+      expect(reqListRes.status).toBe(200);
+      const listedReqs = (
+        reqListRes.body as {
+          service_requests: Array<{ id: string; priority: string; status: string }>;
+        }
+      ).service_requests;
+      expect(listedReqs.some((r) => r.id === reqAId && r.status === 'OPEN')).toBe(true);
+      expect(listedReqs.some((r) => r.id === reqBId)).toBe(false);
+
+      // 6. Cross-hotel mutations return 404 and leave Hotel B untouched.
+      const crossConfirm = await request(testApp)
+        .post(`/dashboard/bookings/${bookBRow.id}/confirm`)
+        .set('Cookie', cookiePair);
+      expect(crossConfirm.status).toBe(404);
+      const hotelBBookingAfter = await db.booking.findUniqueOrThrow({ where: { id: bookBRow.id } });
+      expect(hotelBBookingAfter.status).toBe('REQUESTED');
+
+      const crossResolveHandoff = await request(testApp)
+        .post(`/dashboard/handoffs/${handoffBId}/resolve`)
+        .set('Cookie', cookiePair);
+      expect(crossResolveHandoff.status).toBe(404);
+      expect((await db.handoff.findUniqueOrThrow({ where: { id: handoffBId } })).status).toBe(
+        'OPEN',
+      );
+
+      const crossResolveReq = await request(testApp)
+        .post(`/dashboard/service-requests/${reqBId}/resolve`)
+        .set('Cookie', cookiePair);
+      expect(crossResolveReq.status).toBe(404);
+      expect((await db.serviceRequest.findUniqueOrThrow({ where: { id: reqBId } })).status).toBe(
+        'OPEN',
+      );
+
+      // 7. Confirm active Hotel A booking safely, reject expired hold confirm (409), and release stale un-reaped hold on direct confirm.
+      const confirmExpRes = await request(testApp)
+        .post(`/dashboard/bookings/${bookAExpRow.id}/confirm`)
+        .set('Cookie', cookiePair);
+      expect(confirmExpRes.status).toBe(409);
+
+      const qStale = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-05-18', nights: 1, guests: 1, rooms: 1 });
+      const bStale = await request(testApp)
+        .post('/booking')
+        .set('x-api-key', hotelAKey)
+        .send({
+          quote_id: (qStale.body as { quote_id: string }).quote_id,
+          name: 'Stale Hold Guest',
+          phone: '9855001109',
+        });
+      const staleRow = await db.booking.findUniqueOrThrow({
+        where: { bookingRef: (bStale.body as { booking_ref: string }).booking_ref },
+      });
+      await db.booking.update({
+        where: { id: staleRow.id },
+        data: { holdExpiresAt: new Date(clockNow.getTime() - 10_000) },
+      });
+      const confirmStaleRes = await request(testApp)
+        .post(`/dashboard/bookings/${staleRow.id}/confirm`)
+        .set('Cookie', cookiePair);
+      expect(confirmStaleRes.status).toBe(409);
+      const staleAfterConfirm = await db.booking.findUniqueOrThrow({ where: { id: staleRow.id } });
+      expect(staleAfterConfirm.status).toBe('EXPIRED');
+      expect(staleAfterConfirm.holdReleasedAt).toEqual(clockNow);
+      const staleExpiredHandoff = await db.handoff.findFirst({
+        where: { bookingId: staleRow.id, category: 'expired_hold' },
+      });
+      expect(staleExpiredHandoff).not.toBeNull();
+
+      const confirmActiveRes = await request(testApp)
+        .post(`/dashboard/bookings/${bookARow.id}/confirm`)
+        .set('Cookie', cookiePair);
+      expect(confirmActiveRes.status).toBe(200);
+      expect(confirmActiveRes.body).toMatchObject({
+        confirmed: true,
+        booking_ref: bookARef,
+        status: 'CONFIRMED',
+      });
+      const confirmedRow = await db.booking.findUniqueOrThrow({ where: { id: bookARow.id } });
+      expect(confirmedRow.status).toBe('CONFIRMED');
+      expect(confirmedRow.holdExpiresAt).toBeNull();
+      expect(confirmedRow.confirmedBy).toBe(staffAEmail);
+
+      const resolveHandoffRes = await request(testApp)
+        .post(`/dashboard/handoffs/${handoffAId}/resolve`)
+        .set('Cookie', cookiePair);
+      expect(resolveHandoffRes.status).toBe(200);
+      expect(resolveHandoffRes.body).toMatchObject({
+        resolved: true,
+        item: { id: handoffAId, status: 'RESOLVED' },
+      });
+
+      const resolveReqRes = await request(testApp)
+        .post(`/dashboard/service-requests/${reqAId}/resolve`)
+        .set('Cookie', cookiePair);
+      expect(resolveReqRes.status).toBe(200);
+      expect(resolveReqRes.body).toMatchObject({
+        resolved: true,
+        item: { id: reqAId, status: 'COMPLETED' },
+      });
+
+      // 8. Logout revokes DB session and clears cookie; replaying the old cookie returns 401.
+      const logoutRes = await request(testApp)
+        .post('/dashboard/auth/logout')
+        .set('Cookie', cookiePair);
+      expect(logoutRes.status).toBe(200);
+
+      const replayAfterLogout = await request(testApp)
+        .get('/dashboard/bookings')
+        .set('Cookie', cookiePair);
+      expect(replayAfterLogout.status).toBe(401);
     });
   });
 });

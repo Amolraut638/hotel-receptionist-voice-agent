@@ -4,6 +4,7 @@ import type { AuthenticatedRequest } from '../middleware/auth';
 export interface RateLimitOptions {
   windowMs: number;
   maxRequests: number;
+  statusCode?: number;
   keyFn?: (req: Request) => string;
   body?: Record<string, unknown>;
   now?: () => number;
@@ -33,7 +34,7 @@ export function createRateLimitMiddleware(options: RateLimitOptions) {
     }
 
     if (existing.count >= options.maxRequests) {
-      res.status(200).json(
+      res.status(options.statusCode ?? 200).json(
         options.body ?? {
           rate_limited: true,
           error: 'Too many requests; please try again shortly.',

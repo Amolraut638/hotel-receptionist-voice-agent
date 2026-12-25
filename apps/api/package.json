@@ -22,7 +22,8 @@
     "db:seed": "prisma db seed",
     "db:test:migrate": "tsx prisma/migrateTest.ts",
     "email:test": "tsx src/scripts/sendTestEmail.ts",
-    "bolna:tools": "tsx src/scripts/setupBolnaTools.ts"
+    "bolna:tools": "tsx src/scripts/setupBolnaTools.ts",
+    "staff:create": "tsx src/scripts/createStaffUser.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

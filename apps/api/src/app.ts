@@ -10,9 +10,12 @@ import {
   requireObjectBody,
 } from './middleware/errors';
 import { createRateLimitMiddleware } from './middleware/rateLimit';
+import { createStaffAuthMiddleware } from './middleware/staffAuth';
 import { type AlertsService, createAlertsService } from './modules/alerts/alerts.service';
 import { createBookingsRouter } from './modules/bookings/bookings.routes';
 import { createBookingsService } from './modules/bookings/bookings.service';
+import { createDashboardRouter } from './modules/dashboard/dashboard.routes';
+import { createDashboardService } from './modules/dashboard/dashboard.service';
 import { createFaqsRouter } from './modules/faqs/faqs.routes';
 import { createFaqsService } from './modules/faqs/faqs.service';
 import { createHandoffsRouter } from './modules/handoffs/handoffs.routes';
@@ -30,6 +33,7 @@ export interface CreateAppOptions {
   logger?: Logger;
   now?: () => Date;
   verificationRateLimitMax?: number;
+  loginRateLimitMax?: number;
   emailSender?: EmailSender;
   alertsService?: AlertsService;
   resendApiKey?: string;
@@ -62,12 +66,14 @@ export function createApp(options: CreateAppOptions): Express {
   // Render runs behind one reverse proxy hop; needed so rate limiting tracks caller IPs.
   app.set('trust proxy', 1);
 
+  const resolvedNodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+
   const emailSender =
     options.emailSender ??
     createResendEmailSender({
       ...(options.resendApiKey ? { apiKey: options.resendApiKey } : {}),
       from: options.emailFrom ?? 'Hotel Receptionist <onboarding@resend.dev>',
-      nodeEnv: options.nodeEnv ?? process.env.NODE_ENV ?? 'development',
+      nodeEnv: resolvedNodeEnv,
     });
 
   const alertsService =
@@ -76,6 +82,16 @@ export function createApp(options: CreateAppOptions): Express {
       logger,
       ...(options.now ? { now: options.now } : {}),
     });
+
+  const bookingsService = createBookingsService(options.prisma, {
+    ...(options.now ? { now: options.now } : {}),
+    alertsService,
+  });
+
+  const dashboardService = createDashboardService(options.prisma, bookingsService, {
+    ...(options.now ? { now: options.now } : {}),
+    alertsService,
+  });
 
   const maintenanceService = createMaintenanceService(options.prisma, alertsService, {
     ...(options.now ? { now: options.now } : {}),
@@ -97,6 +113,28 @@ export function createApp(options: CreateAppOptions): Express {
   // Protected by MAINTENANCE_SECRET header rather than hotel x-api-key.
   app.use(createMaintenanceRouter(maintenanceService, options.maintenanceSecret));
 
+  // Mounted before hotel x-api-key auth so dashboard routes rely strictly on staff sessions
+  // and cannot be called using a voice-agent API key.
+  const loginRateLimiter = createRateLimitMiddleware({
+    windowMs: 15 * 60 * 1000,
+    maxRequests: options.loginRateLimitMax ?? 15,
+    statusCode: 429,
+    now: () => (options.now ? options.now().getTime() : Date.now()),
+    keyFn: (req) => `login:${req.ip || 'unknown'}`,
+    body: {
+      error: 'Too many login attempts. Please wait and try again.',
+    },
+  });
+  const staffAuthMiddleware = createStaffAuthMiddleware(options.prisma, options.now);
+  app.use(
+    createDashboardRouter({
+      dashboardService,
+      staffAuthMiddleware,
+      loginRateLimiter,
+      nodeEnv: resolvedNodeEnv,
+    }),
+  );
+
   app.use(createHotelAuthMiddleware(options.prisma));
 
   const parseJsonObject = [express.json({ limit: '10kb' }), requireObjectBody];
@@ -116,10 +154,6 @@ export function createApp(options: CreateAppOptions): Express {
 
   const roomsService = createRoomsService(options.prisma);
   const quotesService = createQuotesService(options.prisma, roomsService, {
-    ...(options.now ? { now: options.now } : {}),
-    alertsService,
-  });
-  const bookingsService = createBookingsService(options.prisma, {
     ...(options.now ? { now: options.now } : {}),
     alertsService,
   });
