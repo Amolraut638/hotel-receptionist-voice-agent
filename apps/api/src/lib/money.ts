@@ -18,6 +18,13 @@ export function paiseToRupees(paise: number): number {
   return Number((paise / 100).toFixed(2));
 }
 
+export function rupeesToPaise(rupees: number): number {
+  if (!Number.isFinite(rupees) || rupees < 0) {
+    throw new Error('Monetary amount must be a non-negative finite number');
+  }
+  return Math.round(rupees * 100);
+}
+
 export function calculateStayTotals(
   ratePerNightPaise: number,
   nights: number,

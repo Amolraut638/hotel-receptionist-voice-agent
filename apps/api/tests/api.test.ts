@@ -19,8 +19,8 @@ import {
   parseIsoDateToUtc,
   validateCheckInAndStay,
 } from '../src/lib/dates';
-import { createLogger } from '../src/lib/logger';
-import { calculateStayTotals, paiseToRupees } from '../src/lib/money';
+import { createLogger, type Logger } from '../src/lib/logger';
+import { calculateStayTotals, paiseToRupees, rupeesToPaise } from '../src/lib/money';
 import { hashPassword, verifyPassword } from '../src/lib/password';
 import { maskPhone, maskPhonesInText, normalizeIndianPhone } from '../src/lib/phone';
 import {
@@ -113,12 +113,14 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
     expect(normalizeIndianPhone('98765')).toBeNull();
 
     expect(maskPhone('9876543210')).toBe('******3210');
-    expect(maskPhonesInText('Please call +91 98765-43210 or 09123456789')).toBe(
-      'Please call ******3210 or ******6789',
+    expect(maskPhonesInText('Please call +91 98765-43210 or 09123456789 or 9876 543 210')).toBe(
+      'Please call ******3210 or ******6789 or ******3210',
     );
+    expect(rupeesToPaise(2850)).toBe(285000);
+    expect(() => rupeesToPaise(-1)).toThrow(/non-negative/);
   });
 
-  it('validates startup env including optional Resend and maintenance settings', () => {
+  it('validates startup env including optional Resend, maintenance, and Bolna webhook settings', () => {
     expect(() => loadEnv({ PORT: '3000' })).toThrow(/DATABASE_URL/);
 
     const config = loadEnv({
@@ -129,6 +131,7 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
       nodeEnv: 'development',
       databaseUrl: 'postgresql://user:pass@ep-test-pooler.ap-southeast-1.aws.neon.tech/neondb',
       emailFrom: 'Hotel Receptionist <onboarding@resend.dev>',
+      bolnaWebhookAllowedIps: [],
     });
 
     const withAlerts = loadEnv({
@@ -136,10 +139,14 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
       RESEND_API_KEY: 're_test_key',
       EMAIL_FROM: 'Alerts <alerts@hotel.example>',
       MAINTENANCE_SECRET: 'long-random-maintenance-secret',
+      BOLNA_WEBHOOK_SECRET: 'long-random-bolna-webhook-secret',
+      BOLNA_WEBHOOK_ALLOWED_IPS: '13.203.39.153, ::ffff:13.126.9.249',
     });
     expect(withAlerts.resendApiKey).toBe('re_test_key');
     expect(withAlerts.emailFrom).toBe('Alerts <alerts@hotel.example>');
     expect(withAlerts.maintenanceSecret).toBe('long-random-maintenance-secret');
+    expect(withAlerts.bolnaWebhookSecret).toBe('long-random-bolna-webhook-secret');
+    expect(withAlerts.bolnaWebhookAllowedIps).toEqual(['13.203.39.153', '13.126.9.249']);
   });
 
   it('never hits real Resend when NODE_ENV=test and formats Resend HTTP headers properly via fetchFn', async () => {
@@ -295,6 +302,9 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
   const hotelAKey = `step4-hotel-a-${runSuffix}`;
   const hotelBKey = `step4-hotel-b-${runSuffix}`;
   const maintenanceSecret = `maint-secret-${runSuffix}`;
+  const bolnaWebhookSecret = `bolna-hook-secret-${runSuffix}`;
+  const hotelABolnaAgentId = `agent-a-${runSuffix}`;
+  const hotelBBolnaAgentId = `agent-b-${runSuffix}`;
   const fixedNow = new Date('2026-12-23T12:00:00.000Z');
   let clockNow = fixedNow;
   let capturedEmails: EmailPayload[] = [];
@@ -338,6 +348,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         checkInTime: '14:00',
         checkOutTime: '11:00',
         alertEmail: `desk-a-${runSuffix}@sunrisetest.invalid`,
+        bolnaAgentId: hotelABolnaAgentId,
         apiKeyHash: hashApiKey(hotelAKey),
         taxEnabled: false,
         bookingHoldMinutes: 15,
@@ -354,6 +365,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         checkInTime: '13:00',
         checkOutTime: '10:00',
         alertEmail: `desk-b-${runSuffix}@pinetest.invalid`,
+        bolnaAgentId: hotelBBolnaAgentId,
         apiKeyHash: hashApiKey(hotelBKey),
         taxEnabled: true,
         taxLabel: 'Hotel Tax',
@@ -482,6 +494,7 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
       emailSender: mockEmailSender,
       alertsService,
       maintenanceSecret,
+      bolnaWebhookSecret,
     });
   });
 
@@ -2876,6 +2889,532 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
         .get('/dashboard/bookings')
         .set('Cookie', cookiePair);
       expect(replayAfterLogout.status).toBe(401);
+    });
+  });
+
+  describe('Step 8 Part B: Date-wise rates/availability, hotel FAQs management, and Bolna call transcripts webhook', () => {
+    it('isolates hotel rates, enforces floor <= rate & non-negative & booked floor, hides floor prices from voice APIs, and leaves existing quotes/bookings untouched', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      const staffEmailA = `rates-a-${runSuffix}@sunrisetest.invalid`;
+      const staffEmailB = `rates-b-${runSuffix}@pinetest.invalid`;
+      const passA = `RatesA-${runSuffix}!`;
+      const passB = `RatesB-${runSuffix}!`;
+      const [hashA, hashB] = await Promise.all([hashPassword(passA), hashPassword(passB)]);
+
+      await db.staffUser.createMany({
+        data: [
+          { hotelId: hotelAId, email: staffEmailA, name: 'Rates A', passwordHash: hashA },
+          { hotelId: hotelBId, email: staffEmailB, name: 'Rates B', passwordHash: hashB },
+        ],
+      });
+
+      // Unauthenticated and voice x-api-key requests must fail on all Part B dashboard endpoints.
+      for (const ep of [
+        { method: 'get' as const, path: '/dashboard/rates' },
+        { method: 'put' as const, path: '/dashboard/rates' },
+        { method: 'get' as const, path: '/dashboard/faqs' },
+        { method: 'post' as const, path: '/dashboard/faqs' },
+        { method: 'get' as const, path: '/dashboard/calls' },
+      ]) {
+        expect((await request(testApp)[ep.method](ep.path)).status).toBe(401);
+        expect(
+          (await request(testApp)[ep.method](ep.path).set('x-api-key', hotelAKey)).status,
+        ).toBe(401);
+      }
+
+      const loginA = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffEmailA, password: passA });
+      expect(loginA.status).toBe(200);
+      const cookieA =
+        ((loginA.headers['set-cookie'] as string[] | undefined)?.[0] ?? '').split(';')[0] ?? '';
+
+      const loginB = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffEmailB, password: passB });
+      expect(loginB.status).toBe(200);
+      const cookieB =
+        ((loginB.headers['set-cookie'] as string[] | undefined)?.[0] ?? '').split(';')[0] ?? '';
+
+      // Create an existing booking on 2027-06-10 (2 rooms of deluxe @ 2800) and an active quote on 2027-06-11.
+      const qBooked = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-06-10', nights: 1, guests: 2, rooms: 2 });
+      expect(qBooked.status).toBe(200);
+      // Voice quote must NEVER expose floor price.
+      expect(JSON.stringify(qBooked.body).toLowerCase()).not.toContain('floor');
+
+      const bExisting = await request(testApp)
+        .post('/booking')
+        .set('x-api-key', hotelAKey)
+        .send({
+          quote_id: (qBooked.body as { quote_id: string }).quote_id,
+          name: 'Rate Snapshot Guest',
+          phone: '9871112200',
+        });
+      const existingRef = (bExisting.body as { booking_ref: string }).booking_ref;
+
+      const qActive = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-06-11', nights: 1, guests: 2, rooms: 1 });
+      const activeQuoteCode = (qActive.body as { quote_id: string }).quote_id;
+
+      // Logged-in Hotel A staff views Hotel A rates (with floor prices); Hotel B stays hidden.
+      const ratesA = await request(testApp)
+        .get('/dashboard/rates?start_date=2027-06-10&days=3')
+        .set('Cookie', cookieA);
+      expect(ratesA.status).toBe(200);
+      const ratesABody = ratesA.body as {
+        room_types: Array<{ id: string; code: string; floor_rate: number }>;
+        rates: Array<{
+          room_type_id: string;
+          room_code: string;
+          date: string;
+          rate: number;
+          floor_rate: number;
+          booked_rooms: number;
+          total_rooms: number;
+        }>;
+      };
+      expect(ratesABody.room_types.some((r) => r.code === 'deluxe' && r.floor_rate === 2500)).toBe(
+        true,
+      );
+      expect(ratesABody.room_types.some((r) => r.code === 'cottage')).toBe(false);
+
+      const june10Row = ratesABody.rates.find(
+        (r) => r.room_code === 'deluxe' && r.date === '2027-06-10',
+      );
+      expect(june10Row).toMatchObject({
+        rate: 2800,
+        floor_rate: 2500,
+        booked_rooms: 2,
+        total_rooms: 4,
+      });
+
+      // Validation: floor > rate, negative values, and availability < booked_rooms must fail.
+      const floorAboveRate = await request(testApp)
+        .put('/dashboard/rates')
+        .set('Cookie', cookieA)
+        .send({
+          room_type_id: hotelADeluxeId,
+          start_date: '2027-06-10',
+          rate: 3000,
+          floor_rate: 3200,
+          bargain_step: 100,
+          total_rooms: 4,
+        });
+      expect(floorAboveRate.status).toBe(400);
+
+      const negativeVal = await request(testApp)
+        .put('/dashboard/rates')
+        .set('Cookie', cookieA)
+        .send({
+          room_type_id: hotelADeluxeId,
+          start_date: '2027-06-10',
+          rate: -100,
+          floor_rate: 0,
+          bargain_step: 50,
+          total_rooms: 4,
+        });
+      expect(negativeVal.status).toBe(400);
+
+      const belowBooked = await request(testApp)
+        .put('/dashboard/rates')
+        .set('Cookie', cookieA)
+        .send({
+          room_type_id: hotelADeluxeId,
+          start_date: '2027-06-10',
+          end_date: '2027-06-11',
+          rate: 3600,
+          floor_rate: 3100,
+          bargain_step: 200,
+          total_rooms: 1,
+        });
+      expect(belowBooked.status).toBe(409);
+
+      // Transaction rolled back atomically: 2027-06-11 must NOT have been changed either.
+      const unchangedJun11Inv = await db.roomDailyInventory.findUnique({
+        where: {
+          roomTypeId_date: {
+            roomTypeId: hotelADeluxeId,
+            date: new Date('2027-06-11T00:00:00.000Z'),
+          },
+        },
+      });
+      expect(unchangedJun11Inv).toBeNull();
+
+      // Cross-hotel edit must return 404.
+      const hotelBRatesRes = await request(testApp).get('/dashboard/rates').set('Cookie', cookieB);
+      const hotelBRoomId =
+        (hotelBRatesRes.body as { room_types: Array<{ id: string }> }).room_types[0]?.id ?? '';
+      expect(hotelBRoomId.length).toBeGreaterThan(0);
+      const crossHotelRateEdit = await request(testApp)
+        .put('/dashboard/rates')
+        .set('Cookie', cookieA)
+        .send({
+          room_type_id: hotelBRoomId,
+          start_date: '2027-06-10',
+          rate: 9999,
+          floor_rate: 8000,
+          bargain_step: 100,
+          total_rooms: 5,
+        });
+      expect(crossHotelRateEdit.status).toBe(404);
+
+      // Valid rate + availability edit succeeds and applies ONLY to new quotes.
+      const validEdit = await request(testApp).put('/dashboard/rates').set('Cookie', cookieA).send({
+        room_type_id: hotelADeluxeId,
+        start_date: '2027-06-10',
+        end_date: '2027-06-11',
+        rate: 3600,
+        floor_rate: 3100,
+        bargain_step: 250,
+        total_rooms: 6,
+        is_closed: false,
+      });
+      expect(validEdit.status).toBe(200);
+      expect(validEdit.body).toMatchObject({ updated: true });
+
+      const [existingBookingRow, existingQuoteRow] = await Promise.all([
+        db.booking.findUniqueOrThrow({ where: { bookingRef: existingRef } }),
+        db.quote.findUniqueOrThrow({ where: { quoteCode: activeQuoteCode } }),
+      ]);
+      expect(existingBookingRow.ratePerNightPaise).toBe(280000);
+      expect(existingBookingRow.totalAmountPaise).toBe(560000);
+      expect(existingQuoteRow.quotedRatePaise).toBe(280000);
+      expect(existingQuoteRow.totalAmountPaise).toBe(280000);
+
+      const freshQuoteAfterEdit = await request(testApp)
+        .post('/quote')
+        .set('x-api-key', hotelAKey)
+        .send({ room: 'deluxe', date: '2027-06-11', nights: 1, guests: 2, rooms: 1 });
+      expect(freshQuoteAfterEdit.body).toMatchObject({
+        available: true,
+        rate_per_night: 3600,
+        total_amount: 3600,
+      });
+      expect(JSON.stringify(freshQuoteAfterEdit.body).toLowerCase()).not.toContain('floor');
+
+      // Voice bargain response must also never contain floor price.
+      const freshBargain = await request(testApp)
+        .post('/bargain')
+        .set('x-api-key', hotelAKey)
+        .send({ quote_id: (freshQuoteAfterEdit.body as { quote_id: string }).quote_id });
+      expect(freshBargain.body).toMatchObject({ rate_per_night: 3350, final: false });
+      expect(JSON.stringify(freshBargain.body).toLowerCase()).not.toContain('floor');
+
+      // FAQ CRUD + isolation + live voice tool sync.
+      const createFaqRes = await request(testApp)
+        .post('/dashboard/faqs')
+        .set('Cookie', cookieA)
+        .send({
+          topic: 'spa_timings',
+          keywords: ['spa', 'massage', 'wellness'],
+          question: 'When is the spa open?',
+          answer: 'Hotel A spa is open daily from 10 AM to 8 PM.',
+          is_active: true,
+        });
+      expect(createFaqRes.status).toBe(201);
+      const createdFaqId = (createFaqRes.body as { faq: { id: string } }).faq.id;
+
+      const voiceFaqMatch = await request(testApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'Is spa massage open?' });
+      expect(voiceFaqMatch.body).toMatchObject({
+        found: true,
+        topic: 'spa_timings',
+        answer: 'Hotel A spa is open daily from 10 AM to 8 PM.',
+      });
+
+      const dupTopicRes = await request(testApp)
+        .post('/dashboard/faqs')
+        .set('Cookie', cookieA)
+        .send({
+          topic: 'spa_timings',
+          keywords: ['spa'],
+          question: 'Spa?',
+          answer: 'Duplicate topic should fail.',
+        });
+      expect(dupTopicRes.status).toBe(409);
+
+      // Hotel B cannot view, edit, or delete Hotel A's FAQ.
+      const faqsB = await request(testApp).get('/dashboard/faqs').set('Cookie', cookieB);
+      expect(
+        (faqsB.body as { faqs: Array<{ id: string }> }).faqs.some((f) => f.id === createdFaqId),
+      ).toBe(false);
+      expect(
+        (
+          await request(testApp)
+            .put(`/dashboard/faqs/${createdFaqId}`)
+            .set('Cookie', cookieB)
+            .send({
+              topic: 'spa_timings',
+              keywords: ['spa'],
+              question: 'Hacked',
+              answer: 'Cross tenant edit blocked.',
+            })
+        ).status,
+      ).toBe(404);
+      expect(
+        (await request(testApp).delete(`/dashboard/faqs/${createdFaqId}`).set('Cookie', cookieB))
+          .status,
+      ).toBe(404);
+
+      const updateFaqRes = await request(testApp)
+        .put(`/dashboard/faqs/${createdFaqId}`)
+        .set('Cookie', cookieA)
+        .send({
+          topic: 'spa_timings',
+          keywords: ['spa'],
+          question: 'When is the spa open?',
+          answer: 'Spa temporarily closed for renovation.',
+          is_active: false,
+        });
+      expect(updateFaqRes.status).toBe(200);
+      expect(
+        (await request(testApp).delete(`/dashboard/faqs/${createdFaqId}`).set('Cookie', cookieA))
+          .status,
+      ).toBe(200);
+    });
+
+    it('verifies Bolna webhooks, strips sensitive payloads/keys/logs, masks phones, maps hotel from agent_id, deduplicates retries, and isolates transcripts', async () => {
+      const { app: testApp, prisma: db } = requireApp();
+
+      const staffEmailA = `calls-a-${runSuffix}@sunrisetest.invalid`;
+      const staffEmailB = `calls-b-${runSuffix}@pinetest.invalid`;
+      const passA = `CallsA-${runSuffix}!`;
+      const passB = `CallsB-${runSuffix}!`;
+      const [hashA, hashB] = await Promise.all([hashPassword(passA), hashPassword(passB)]);
+
+      await db.staffUser.createMany({
+        data: [
+          { hotelId: hotelAId, email: staffEmailA, name: 'Calls A', passwordHash: hashA },
+          { hotelId: hotelBId, email: staffEmailB, name: 'Calls B', passwordHash: hashB },
+        ],
+      });
+
+      const loginA = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffEmailA, password: passA });
+      const cookieA =
+        ((loginA.headers['set-cookie'] as string[] | undefined)?.[0] ?? '').split(';')[0] ?? '';
+      const loginB = await request(testApp)
+        .post('/dashboard/auth/login')
+        .send({ email: staffEmailB, password: passB });
+      const cookieB =
+        ((loginB.headers['set-cookie'] as string[] | undefined)?.[0] ?? '').split(';')[0] ?? '';
+
+      // Unconfigured webhook secret -> 503.
+      const unconfiguredApp = createApp({
+        prisma: db,
+        logger: createLogger(true),
+        now: () => clockNow,
+      });
+      expect(
+        (
+          await request(unconfiguredApp)
+            .post('/webhooks/bolna')
+            .send({ id: 'c-503', agent_id: hotelABolnaAgentId, status: 'completed' })
+        ).status,
+      ).toBe(503);
+
+      // Auth & IP checks: missing secret, wrong secret, hotel API key, session cookie -> 401; IP allowlist enforces Bolna static IPs.
+      expect((await request(testApp).post('/webhooks/bolna').send({})).status).toBe(401);
+      expect(
+        (
+          await request(testApp)
+            .post('/webhooks/bolna')
+            .set('x-webhook-secret', 'wrong-secret')
+            .send({ id: 'c-bad', agent_id: hotelABolnaAgentId, status: 'completed' })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(testApp)
+            .post('/webhooks/bolna')
+            .set('x-api-key', hotelAKey)
+            .send({ id: 'c-key', agent_id: hotelABolnaAgentId, status: 'completed' })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(testApp)
+            .post('/webhooks/bolna')
+            .set('Cookie', cookieA)
+            .send({ id: 'c-cookie', agent_id: hotelABolnaAgentId, status: 'completed' })
+        ).status,
+      ).toBe(401);
+
+      const capturedLogs: Array<{ level: string; msg: string; meta?: Record<string, unknown> }> =
+        [];
+      const spyLogger: Logger = {
+        info: (msg, meta) => capturedLogs.push({ level: 'info', msg, ...(meta ? { meta } : {}) }),
+        warn: (msg, meta) => capturedLogs.push({ level: 'warn', msg, ...(meta ? { meta } : {}) }),
+        error: (msg, meta) => capturedLogs.push({ level: 'error', msg, ...(meta ? { meta } : {}) }),
+      };
+
+      const ipCheckedApp = createApp({
+        prisma: db,
+        logger: spyLogger,
+        now: () => clockNow,
+        bolnaWebhookSecret,
+        bolnaWebhookAllowedIps: ['13.203.39.153', '13.126.9.249', '13.202.133.53'],
+      });
+
+      const blockedIpRes = await request(ipCheckedApp)
+        .post('/webhooks/bolna')
+        .set('x-webhook-secret', bolnaWebhookSecret)
+        .set('X-Forwarded-For', '203.0.113.99')
+        .send({ id: `ip-blocked-${runSuffix}`, agent_id: hotelABolnaAgentId, status: 'completed' });
+      expect(blockedIpRes.status).toBe(401);
+
+      // Unknown agent_id -> 404.
+      const unknownAgentRes = await request(ipCheckedApp)
+        .post('/webhooks/bolna')
+        .set('x-webhook-secret', bolnaWebhookSecret)
+        .set('X-Forwarded-For', '13.203.39.153')
+        .send({
+          id: `call-unknown-${runSuffix}`,
+          agent_id: 'unknown-agent-id',
+          status: 'completed',
+        });
+      expect(unknownAgentRes.status).toBe(404);
+
+      const callIdA = `bolna-call-a-${runSuffix}`;
+      // Step 1: initial non-terminal lifecycle event.
+      const firstWebhook = await request(ipCheckedApp)
+        .post('/webhooks/bolna')
+        .set('x-webhook-secret', bolnaWebhookSecret)
+        .set('X-Forwarded-For', '13.203.39.153')
+        .send({
+          id: callIdA,
+          agent_id: hotelABolnaAgentId,
+          status: 'in-progress',
+          conversation_duration: 0,
+          transcript: '',
+          created_at: '2026-12-25T10:15:00.000Z',
+        });
+      expect(firstWebhook.status).toBe(200);
+      expect(firstWebhook.body).toEqual({
+        ok: true,
+        call_id: callIdA,
+        call_status: 'in-progress',
+        deduplicated: false,
+      });
+
+      // Step 2: completed webhook carrying extra raw headers, API keys, telephony numbers, and transcript phone numbers.
+      const completedWebhook = await request(ipCheckedApp)
+        .post('/webhooks/bolna')
+        .set('Authorization', `Bearer ${bolnaWebhookSecret}`)
+        .set('X-Forwarded-For', '13.126.9.249')
+        .send({
+          id: callIdA,
+          agent_id: hotelABolnaAgentId,
+          status: 'completed',
+          conversation_duration: 48,
+          transcript:
+            'user: Call me back on +91 98765-43210 or 9811122334\nagent: Sure, I noted ******3210.',
+          created_at: '2026-12-25T10:15:00.000Z',
+          updated_at: '2026-12-25T10:15:52.000Z',
+          headers: { 'x-api-key': hotelAKey },
+          extracted_data: { secret_note: 'should_never_be_saved' },
+          telephony_data: {
+            duration: 50,
+            from_number: '+919876543210',
+            to_number: '+919800000000',
+            recording_url: 'https://recordings.example/secret.mp3',
+          },
+        });
+      expect(completedWebhook.status).toBe(200);
+      expect(completedWebhook.body).toEqual({
+        ok: true,
+        call_id: callIdA,
+        call_status: 'completed',
+        deduplicated: true,
+      });
+
+      // Step 3: duplicate completed replay & delayed out-of-order event must not duplicate or overwrite completed data.
+      const staleReplay = await request(ipCheckedApp)
+        .post('/webhooks/bolna')
+        .set('x-webhook-secret', bolnaWebhookSecret)
+        .set('X-Forwarded-For', '13.202.133.53')
+        .send({
+          id: callIdA,
+          agent_id: hotelABolnaAgentId,
+          status: 'call-disconnected',
+          conversation_duration: 0,
+          transcript: '',
+        });
+      expect(staleReplay.status).toBe(200);
+      expect(staleReplay.body).toMatchObject({
+        ok: true,
+        call_id: callIdA,
+        call_status: 'completed',
+        deduplicated: true,
+      });
+
+      // Same call id sent with another hotel's agent_id must be rejected with 409.
+      const crossAgentConflict = await request(testApp)
+        .post('/webhooks/bolna')
+        .set('x-webhook-secret', bolnaWebhookSecret)
+        .send({
+          id: callIdA,
+          agent_id: hotelBBolnaAgentId,
+          status: 'completed',
+        });
+      expect(crossAgentConflict.status).toBe(409);
+
+      // Verify exactly one DB record exists, phones are masked, and raw headers/recording URL were dropped.
+      const storedCalls = await db.callTranscript.findMany({ where: { bolnaCallId: callIdA } });
+      expect(storedCalls).toHaveLength(1);
+      expect(storedCalls[0]).toMatchObject({
+        hotelId: hotelAId,
+        bolnaCallId: callIdA,
+        bolnaAgentId: hotelABolnaAgentId,
+        status: 'completed',
+        durationSeconds: 48,
+      });
+      expect(storedCalls[0]?.transcript).toContain('******3210');
+      expect(storedCalls[0]?.transcript).toContain('******2334');
+      expect(storedCalls[0]?.transcript).not.toContain('98765');
+      expect(storedCalls[0]?.transcript).not.toContain('9811122334');
+
+      // Logger must never contain raw payload, API key, recording URL, or phone numbers.
+      const serializedLogs = JSON.stringify(capturedLogs);
+      expect(serializedLogs).not.toContain(hotelAKey);
+      expect(serializedLogs).not.toContain('9876543210');
+      expect(serializedLogs).not.toContain('9811122334');
+      expect(serializedLogs).not.toContain('should_never_be_saved');
+      expect(serializedLogs).not.toContain('recordings.example');
+
+      // Dashboard calls endpoint shows masked transcript ONLY to Hotel A, never Hotel B.
+      const callsA = await request(testApp).get('/dashboard/calls').set('Cookie', cookieA);
+      expect(callsA.status).toBe(200);
+      const callsListA = (
+        callsA.body as {
+          calls: Array<{ bolna_call_id: string; duration_seconds: number; transcript: string }>;
+        }
+      ).calls;
+      expect(
+        callsListA.some(
+          (c) =>
+            c.bolna_call_id === callIdA &&
+            c.duration_seconds === 48 &&
+            c.transcript.includes('******3210') &&
+            !c.transcript.includes('9811122334'),
+        ),
+      ).toBe(true);
+
+      const callsB = await request(testApp).get('/dashboard/calls').set('Cookie', cookieB);
+      expect(
+        (callsB.body as { calls: Array<{ bolna_call_id: string }> }).calls.some(
+          (c) => c.bolna_call_id === callIdA,
+        ),
+      ).toBe(false);
     });
   });
 });

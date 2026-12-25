@@ -6,7 +6,13 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
 } from '../../middleware/staffAuth';
-import { staffLoginSchema, uuidParamSchema } from './dashboard.schema';
+import {
+  listRatesQuerySchema,
+  staffLoginSchema,
+  updateRatesSchema,
+  upsertFaqSchema,
+  uuidParamSchema,
+} from './dashboard.schema';
 import type { DashboardService } from './dashboard.service';
 
 export function createDashboardController(dashboardService: DashboardService, nodeEnv?: string) {
@@ -122,6 +128,93 @@ export function createDashboardController(dashboardService: DashboardService, no
 
       const result = await dashboardService.resolveServiceRequest(staff.hotel.id, params.data.id);
       res.status(result.status).json(result.body);
+    },
+
+    listRates: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const parsed = listRatesQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        const message = parsed.error.issues[0]?.message ?? 'Invalid query parameters';
+        res.status(400).json({ error: message });
+        return;
+      }
+
+      const payload = await dashboardService.listRates(
+        staff.hotel.id,
+        staff.hotel.timezone,
+        parsed.data.start_date,
+        parsed.data.days,
+      );
+      res.status(200).json(payload);
+    },
+
+    updateRates: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const parsed = updateRatesSchema.safeParse(req.body);
+      if (!parsed.success) {
+        const message = parsed.error.issues[0]?.message ?? 'Invalid rate update payload';
+        res.status(400).json({ updated: false, error: message });
+        return;
+      }
+
+      const result = await dashboardService.updateRates(staff.hotel.id, parsed.data);
+      res.status(result.status).json(result.body);
+    },
+
+    listFaqs: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const payload = await dashboardService.listFaqs(staff.hotel.id);
+      res.status(200).json(payload);
+    },
+
+    createFaq: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const parsed = upsertFaqSchema.safeParse(req.body);
+      if (!parsed.success) {
+        const message = parsed.error.issues[0]?.message ?? 'Invalid FAQ payload';
+        res.status(400).json({ saved: false, error: message });
+        return;
+      }
+
+      const result = await dashboardService.createFaq(staff.hotel.id, parsed.data);
+      res.status(result.status).json(result.body);
+    },
+
+    updateFaq: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const params = uuidParamSchema.safeParse(req.params);
+      if (!params.success) {
+        res.status(400).json({ saved: false, error: 'Invalid FAQ identifier' });
+        return;
+      }
+
+      const parsed = upsertFaqSchema.safeParse(req.body);
+      if (!parsed.success) {
+        const message = parsed.error.issues[0]?.message ?? 'Invalid FAQ payload';
+        res.status(400).json({ saved: false, error: message });
+        return;
+      }
+
+      const result = await dashboardService.updateFaq(staff.hotel.id, params.data.id, parsed.data);
+      res.status(result.status).json(result.body);
+    },
+
+    deleteFaq: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const params = uuidParamSchema.safeParse(req.params);
+      if (!params.success) {
+        res.status(400).json({ deleted: false, error: 'Invalid FAQ identifier' });
+        return;
+      }
+
+      const result = await dashboardService.deleteFaq(staff.hotel.id, params.data.id);
+      res.status(result.status).json(result.body);
+    },
+
+    listCalls: async (req: Request, res: Response): Promise<void> => {
+      const staff = getRequestStaff(req);
+      const calls = await dashboardService.listCalls(staff.hotel.id);
+      res.status(200).json({ calls });
     },
   };
 }

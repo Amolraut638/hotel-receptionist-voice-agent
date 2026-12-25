@@ -1,5 +1,5 @@
 const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
-const TEXT_PHONE_RE = /(?:\+?91[\s-]*)?(?:\b0)?[6-9]\d{4}[\s-]?\d{5}\b/g;
+const TEXT_PHONE_RE = /(?<!\d)(?:\+?91[\s-]*)?(?:0)?[6-9](?:[\s-]?\d){9}(?!\d)/g;
 
 export function normalizeIndianPhone(input: string): string | null {
   const stripped = input.trim().replace(/[\s()-]/g, '');

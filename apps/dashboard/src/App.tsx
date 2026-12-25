@@ -2,26 +2,41 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ApiError,
   confirmBooking,
+  createFaq,
+  deleteFaq,
   fetchBookings,
+  fetchCalls,
   fetchCurrentSession,
+  fetchFaqs,
   fetchHandoffs,
+  fetchRates,
   fetchServiceRequests,
   logoutStaff,
   resolveHandoff,
   resolveServiceRequest,
+  updateFaq,
+  updateRates,
 } from './api';
 import { BookingsTable } from './components/BookingsTable';
+import { CallsPanel } from './components/CallsPanel';
+import { FaqsPanel } from './components/FaqsPanel';
 import { HandoffsTable } from './components/HandoffsTable';
 import { LoginForm } from './components/LoginForm';
+import { RatesPanel } from './components/RatesPanel';
 import { ServiceRequestsTable } from './components/ServiceRequestsTable';
 import type {
   DashboardBooking,
+  DashboardCallTranscript,
+  DashboardFaqsPayload,
   DashboardHandoff,
+  DashboardRatesPayload,
   DashboardServiceRequest,
   SessionState,
+  UpdateRatesPayload,
+  UpsertFaqPayload,
 } from './types';
 
-type DashboardTab = 'bookings' | 'handoffs' | 'service_requests';
+type DashboardTab = 'bookings' | 'handoffs' | 'service_requests' | 'rates' | 'faqs' | 'calls';
 
 export function App() {
   const [session, setSession] = useState<SessionState | null>(null);
@@ -32,37 +47,50 @@ export function App() {
   const [bookings, setBookings] = useState<DashboardBooking[]>([]);
   const [handoffs, setHandoffs] = useState<DashboardHandoff[]>([]);
   const [serviceRequests, setServiceRequests] = useState<DashboardServiceRequest[]>([]);
+  const [ratesPayload, setRatesPayload] = useState<DashboardRatesPayload | null>(null);
+  const [faqsPayload, setFaqsPayload] = useState<DashboardFaqsPayload | null>(null);
+  const [calls, setCalls] = useState<DashboardCallTranscript[]>([]);
 
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'error' | 'success'; text: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const loadDashboardData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [nextBookings, nextHandoffs, nextRequests] = await Promise.all([
-        fetchBookings(),
-        fetchHandoffs(),
-        fetchServiceRequests(),
-      ]);
-      setBookings(nextBookings);
-      setHandoffs(nextHandoffs);
-      setServiceRequests(nextRequests);
-      setNowMs(Date.now());
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setSession(null);
-        return;
+  const loadDashboardData = useCallback(
+    async (rateStart?: string, rateDays?: number) => {
+      setLoading(true);
+      try {
+        const [nextBookings, nextHandoffs, nextRequests, nextRates, nextFaqs, nextCalls] =
+          await Promise.all([
+            fetchBookings(),
+            fetchHandoffs(),
+            fetchServiceRequests(),
+            fetchRates(rateStart ?? ratesPayload?.start_date, rateDays ?? ratesPayload?.days ?? 14),
+            fetchFaqs(),
+            fetchCalls(),
+          ]);
+        setBookings(nextBookings);
+        setHandoffs(nextHandoffs);
+        setServiceRequests(nextRequests);
+        setRatesPayload(nextRates);
+        setFaqsPayload(nextFaqs);
+        setCalls(nextCalls);
+        setNowMs(Date.now());
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setSession(null);
+          return;
+        }
+        setBanner({
+          kind: 'error',
+          text: err instanceof Error ? err.message : 'Failed to load dashboard data',
+        });
+      } finally {
+        setLoading(false);
       }
-      setBanner({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to load dashboard data',
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [ratesPayload?.start_date, ratesPayload?.days],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -170,6 +198,113 @@ export function App() {
     }
   }
 
+  async function handleChangeRatesWindow(startDate: string, days: number): Promise<void> {
+    setBanner(null);
+    try {
+      const next = await fetchRates(startDate, days);
+      setRatesPayload(next);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSession(null);
+        return;
+      }
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to load rates window',
+      });
+    }
+  }
+
+  async function handleSaveRate(payload: UpdateRatesPayload): Promise<boolean> {
+    setBusyId('rates-save');
+    setBanner(null);
+    try {
+      await updateRates(payload);
+      setBanner({ kind: 'success', text: 'Rates and availability updated.' });
+      await loadDashboardData();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSession(null);
+        return false;
+      }
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not save rate update',
+      });
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleCreateFaq(payload: UpsertFaqPayload): Promise<boolean> {
+    setBusyId('faq-create');
+    setBanner(null);
+    try {
+      await createFaq(payload);
+      setBanner({ kind: 'success', text: 'FAQ saved.' });
+      await loadDashboardData();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSession(null);
+        return false;
+      }
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not save FAQ',
+      });
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleUpdateFaq(id: string, payload: UpsertFaqPayload): Promise<boolean> {
+    setBusyId(id);
+    setBanner(null);
+    try {
+      await updateFaq(id, payload);
+      setBanner({ kind: 'success', text: 'FAQ updated.' });
+      await loadDashboardData();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSession(null);
+        return false;
+      }
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not update FAQ',
+      });
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDeleteFaq(id: string): Promise<void> {
+    setBusyId(id);
+    setBanner(null);
+    try {
+      await deleteFaq(id);
+      setBanner({ kind: 'success', text: 'FAQ deleted.' });
+      await loadDashboardData();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSession(null);
+        return;
+      }
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not delete FAQ',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleLogout(): Promise<void> {
     try {
       await logoutStaff();
@@ -178,6 +313,9 @@ export function App() {
       setBookings([]);
       setHandoffs([]);
       setServiceRequests([]);
+      setRatesPayload(null);
+      setFaqsPayload(null);
+      setCalls([]);
       setBanner(null);
     }
   }
@@ -207,6 +345,8 @@ export function App() {
   const openRequestsCount = serviceRequests.filter(
     (r) => r.status === 'OPEN' || r.status === 'IN_PROGRESS',
   ).length;
+  const showActionableToggle =
+    activeTab === 'bookings' || activeTab === 'handoffs' || activeTab === 'service_requests';
 
   return (
     <div className="shell">
@@ -269,18 +409,47 @@ export function App() {
           >
             Service Requests ({String(openRequestsCount)} open)
           </button>
+          <button
+            type="button"
+            className={activeTab === 'rates' ? 'tab active' : 'tab'}
+            onClick={() => {
+              setActiveTab('rates');
+            }}
+          >
+            Rates & Availability
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'faqs' ? 'tab active' : 'tab'}
+            onClick={() => {
+              setActiveTab('faqs');
+            }}
+          >
+            Hotel FAQs ({String(faqsPayload?.faqs.length ?? 0)})
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'calls' ? 'tab active' : 'tab'}
+            onClick={() => {
+              setActiveTab('calls');
+            }}
+          >
+            Call Transcripts ({String(calls.length)})
+          </button>
         </nav>
 
-        <label className="filter-toggle">
-          <input
-            type="checkbox"
-            checked={showOpenOnly}
-            onChange={(e) => {
-              setShowOpenOnly(e.target.checked);
-            }}
-          />
-          <span>Show actionable only</span>
-        </label>
+        {showActionableToggle ? (
+          <label className="filter-toggle">
+            <input
+              type="checkbox"
+              checked={showOpenOnly}
+              onChange={(e) => {
+                setShowOpenOnly(e.target.checked);
+              }}
+            />
+            <span>Show actionable only</span>
+          </label>
+        ) : null}
       </div>
 
       {banner ? (
@@ -309,7 +478,7 @@ export function App() {
               void handleResolveHandoff(id);
             }}
           />
-        ) : (
+        ) : activeTab === 'service_requests' ? (
           <ServiceRequestsTable
             requests={visibleRequests}
             timeZone={session.hotel.timezone}
@@ -318,6 +487,24 @@ export function App() {
               void handleResolveServiceRequest(id);
             }}
           />
+        ) : activeTab === 'rates' ? (
+          <RatesPanel
+            payload={ratesPayload}
+            busy={busyId !== null}
+            onChangeRange={handleChangeRatesWindow}
+            onSaveRate={handleSaveRate}
+          />
+        ) : activeTab === 'faqs' ? (
+          <FaqsPanel
+            payload={faqsPayload}
+            timeZone={session.hotel.timezone}
+            busy={busyId !== null}
+            onCreateFaq={handleCreateFaq}
+            onUpdateFaq={handleUpdateFaq}
+            onDeleteFaq={handleDeleteFaq}
+          />
+        ) : (
+          <CallsPanel calls={calls} timeZone={session.hotel.timezone} />
         )}
       </main>
     </div>

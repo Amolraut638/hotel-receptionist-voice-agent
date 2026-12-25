@@ -1,8 +1,15 @@
 import type {
   DashboardBooking,
+  DashboardCallTranscript,
+  DashboardDailyRate,
+  DashboardFaq,
+  DashboardFaqsPayload,
   DashboardHandoff,
+  DashboardRatesPayload,
   DashboardServiceRequest,
   SessionState,
+  UpdateRatesPayload,
+  UpsertFaqPayload,
 } from './types';
 
 export class ApiError extends Error {
@@ -93,4 +100,54 @@ export function resolveServiceRequest(
   return requestJson(`/api/dashboard/service-requests/${encodeURIComponent(id)}/resolve`, {
     method: 'POST',
   });
+}
+
+export function fetchRates(startDate?: string, days = 14): Promise<DashboardRatesPayload> {
+  const params = new URLSearchParams();
+  if (startDate) {
+    params.set('start_date', startDate);
+  }
+  params.set('days', String(days));
+  return requestJson<DashboardRatesPayload>(`/api/dashboard/rates?${params.toString()}`);
+}
+
+export function updateRates(
+  payload: UpdateRatesPayload,
+): Promise<{ updated: true; rates: DashboardDailyRate[] }> {
+  return requestJson('/api/dashboard/rates', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchFaqs(): Promise<DashboardFaqsPayload> {
+  return requestJson<DashboardFaqsPayload>('/api/dashboard/faqs');
+}
+
+export function createFaq(payload: UpsertFaqPayload): Promise<{ saved: true; faq: DashboardFaq }> {
+  return requestJson('/api/dashboard/faqs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateFaq(
+  id: string,
+  payload: UpsertFaqPayload,
+): Promise<{ saved: true; faq: DashboardFaq }> {
+  return requestJson(`/api/dashboard/faqs/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteFaq(id: string): Promise<{ deleted: true }> {
+  return requestJson(`/api/dashboard/faqs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchCalls(): Promise<DashboardCallTranscript[]> {
+  const data = await requestJson<{ calls: DashboardCallTranscript[] }>('/api/dashboard/calls');
+  return data.calls;
 }

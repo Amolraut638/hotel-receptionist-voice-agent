@@ -23,7 +23,9 @@ const app = createApp({
   emailSender,
   alertsService,
   nodeEnv: config.nodeEnv,
+  bolnaWebhookAllowedIps: config.bolnaWebhookAllowedIps,
   ...(config.maintenanceSecret ? { maintenanceSecret: config.maintenanceSecret } : {}),
+  ...(config.bolnaWebhookSecret ? { bolnaWebhookSecret: config.bolnaWebhookSecret } : {}),
 });
 
 const server = app.listen(config.port, () => {

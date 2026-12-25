@@ -59,3 +59,16 @@ export function humanizeLabel(value: string): string {
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ');
 }
+
+export function formatDurationSeconds(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
+    return '-';
+  }
+  const rounded = Math.round(seconds);
+  const mins = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  if (mins === 0) {
+    return `${String(rem)}s`;
+  }
+  return `${String(mins)}m ${String(rem).padStart(2, '0')}s`;
+}

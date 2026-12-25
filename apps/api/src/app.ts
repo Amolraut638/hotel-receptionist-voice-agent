@@ -27,6 +27,8 @@ import { createQuotesService } from './modules/quotes/quotes.service';
 import { createRoomsService } from './modules/rooms/rooms.service';
 import { createServiceRequestsRouter } from './modules/serviceRequests/serviceRequests.routes';
 import { createServiceRequestsService } from './modules/serviceRequests/serviceRequests.service';
+import { createBolnaWebhookRouter } from './modules/webhooks/bolna.routes';
+import { createBolnaWebhookService } from './modules/webhooks/bolna.service';
 
 export interface CreateAppOptions {
   prisma: PrismaClient;
@@ -40,6 +42,8 @@ export interface CreateAppOptions {
   emailFrom?: string;
   nodeEnv?: string;
   maintenanceSecret?: string;
+  bolnaWebhookSecret?: string;
+  bolnaWebhookAllowedIps?: string[];
 }
 
 const JSON_TOOL_ROUTES = [
@@ -112,6 +116,20 @@ export function createApp(options: CreateAppOptions): Express {
 
   // Protected by MAINTENANCE_SECRET header rather than hotel x-api-key.
   app.use(createMaintenanceRouter(maintenanceService, options.maintenanceSecret));
+
+  // Protected by BOLNA_WEBHOOK_SECRET (+ optional BOLNA_WEBHOOK_ALLOWED_IPS) rather than x-api-key.
+  const bolnaWebhookService = createBolnaWebhookService(options.prisma, {
+    logger,
+    ...(options.now ? { now: options.now } : {}),
+  });
+  app.use(
+    createBolnaWebhookRouter({
+      webhookService: bolnaWebhookService,
+      logger,
+      ...(options.bolnaWebhookSecret ? { webhookSecret: options.bolnaWebhookSecret } : {}),
+      ...(options.bolnaWebhookAllowedIps ? { allowedIps: options.bolnaWebhookAllowedIps } : {}),
+    }),
+  );
 
   // Mounted before hotel x-api-key auth so dashboard routes rely strictly on staff sessions
   // and cannot be called using a voice-agent API key.

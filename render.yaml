@@ -23,3 +23,5 @@ services:
         value: Hotel Receptionist <onboarding@resend.dev>
       - key: MAINTENANCE_SECRET
         sync: false
+      - key: BOLNA_WEBHOOK_SECRET
+        sync: false
