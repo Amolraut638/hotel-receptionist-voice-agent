@@ -1,4 +1,4 @@
-import express, { type Request, Router } from 'express';
+import express, { type Request, type RequestHandler, Router } from 'express';
 import { hashApiKey, verifyApiKeyHash } from '../../lib/apiKey';
 import type { Logger } from '../../lib/logger';
 import { asyncRoute, requireObjectBody } from '../../middleware/errors';
@@ -10,6 +10,7 @@ export interface BolnaWebhookRouterOptions {
   logger: Logger;
   webhookSecret?: string;
   allowedIps?: string[];
+  rateLimiter?: RequestHandler;
 }
 
 function extractWebhookSecret(req: Request): string | null {
@@ -39,8 +40,11 @@ export function createBolnaWebhookRouter(options: BolnaWebhookRouterOptions): Ro
       .filter((ip) => ip.length > 0),
   );
 
+  const rateLimitGuard = options.rateLimiter ? [options.rateLimiter] : [];
+
   router.post(
     '/webhooks/bolna',
+    ...rateLimitGuard,
     (req, res, next) => {
       if (!expectedHash) {
         res.status(503).json({ error: 'bolna webhook secret not configured' });

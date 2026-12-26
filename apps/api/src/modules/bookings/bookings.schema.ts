@@ -8,7 +8,7 @@ const normalizedPhoneField = z
   .trim()
   .transform((val) => normalizeIndianPhone(val))
   .refine((val): val is string => val !== null, {
-    message: 'Valid 10 digit Indian phone required',
+    error: 'Valid 10 digit Indian phone required',
   });
 
 const bookingRefField = z

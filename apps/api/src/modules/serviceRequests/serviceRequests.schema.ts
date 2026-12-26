@@ -11,7 +11,7 @@ const requiredPhoneField = z
   .trim()
   .transform((val) => normalizeIndianPhone(val))
   .refine((val): val is string => val !== null, {
-    message: 'Valid 10 digit Indian phone required',
+    error: 'Valid 10 digit Indian phone required',
   });
 
 const optionalDateField = emptyToUndefined(
@@ -30,7 +30,7 @@ export const housekeepingSchema = z
     phone: optionalIndianPhoneField,
   })
   .refine((data) => data.room_no.length > 0 || data.phone.length > 0, {
-    message: 'Please provide room_no or phone number',
+    error: 'Please provide room_no or phone number',
     path: ['room_no'],
   });
 
@@ -44,7 +44,7 @@ export const wakeupCallSchema = z
     details: optionalTextField(500),
   })
   .refine((data) => data.room_no.length > 0 || data.phone.length > 0, {
-    message: 'Please provide room_no or phone number',
+    error: 'Please provide room_no or phone number',
     path: ['room_no'],
   });
 

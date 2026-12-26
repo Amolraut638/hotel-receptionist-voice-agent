@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import type { ZodType, ZodTypeDef } from 'zod';
+import type { ZodType } from 'zod';
 import { getRequestHotel, type AuthenticatedHotel } from '../../middleware/auth';
 import {
   complaintSchema,
@@ -11,8 +11,8 @@ import {
 import type { ServiceRequestResponse, ServiceRequestsService } from './serviceRequests.service';
 
 export function createServiceRequestsController(service: ServiceRequestsService) {
-  function handle<TOutput, TInput>(
-    schema: ZodType<TOutput, ZodTypeDef, TInput>,
+  function handle<TOutput>(
+    schema: ZodType<TOutput>,
     runner: (hotel: AuthenticatedHotel, input: TOutput) => Promise<ServiceRequestResponse>,
   ) {
     return async (req: Request, res: Response): Promise<void> => {

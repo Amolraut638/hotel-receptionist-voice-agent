@@ -24,9 +24,7 @@ export function cleanOptionalToolValue(val: unknown): unknown {
   return val;
 }
 
-export function emptyToUndefined<T extends z.ZodTypeAny>(
-  schema: T,
-): z.ZodType<z.output<T>, z.ZodTypeDef, unknown> {
+export function emptyToUndefined<T extends z.ZodType>(schema: T): z.ZodType<z.output<T>> {
   return z.preprocess(cleanOptionalToolValue, schema);
 }
 
@@ -40,5 +38,5 @@ export const optionalIndianPhoneField = emptyToUndefined(z.string().trim().optio
     return normalizeIndianPhone(val);
   })
   .refine((val): val is string => val !== null, {
-    message: 'Valid 10 digit Indian phone required when phone is provided',
+    error: 'Valid 10 digit Indian phone required when phone is provided',
   });

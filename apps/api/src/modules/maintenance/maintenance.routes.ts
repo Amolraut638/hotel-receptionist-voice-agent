@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { hashApiKey, verifyApiKeyHash } from '../../lib/apiKey';
 import { asyncRoute } from '../../middleware/errors';
 import { createMaintenanceController } from './maintenance.controller';
@@ -7,13 +7,16 @@ import type { MaintenanceService } from './maintenance.service';
 export function createMaintenanceRouter(
   maintenanceService: MaintenanceService,
   maintenanceSecret?: string,
+  rateLimiter?: RequestHandler,
 ): Router {
   const router = Router();
   const controller = createMaintenanceController(maintenanceService);
   const expectedHash = maintenanceSecret ? hashApiKey(maintenanceSecret) : null;
+  const rateLimitGuard = rateLimiter ? [rateLimiter] : [];
 
   router.post(
     '/internal/maintenance',
+    ...rateLimitGuard,
     (req, res, next) => {
       if (!expectedHash) {
         res.status(503).json({ error: 'maintenance secret not configured' });

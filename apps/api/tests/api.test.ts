@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PrismaClient } from '@prisma/client';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
@@ -28,6 +29,7 @@ import {
   createPrismaClient,
   wakePrismaClient,
 } from '../src/lib/prisma';
+import { createRateLimitMiddleware } from '../src/middleware/rateLimit';
 import { parseCookieHeader } from '../src/middleware/staffAuth';
 import { type AlertsService, createAlertsService } from '../src/modules/alerts/alerts.service';
 import { releaseExpiredBookingHolds } from '../src/modules/bookings/bookingHolds';
@@ -294,6 +296,211 @@ describe('Unit helpers: dates, money/tax, phone, and env', () => {
       const content = fs.readFileSync(filePath, 'utf8');
       expect(content).not.toMatch(/x-api-key|SEED_SUNRISE|SEED_HIMALAYAN|hotel-api-key/i);
     }
+
+    expect(fs.existsSync(path.join(repoRoot, 'apps', 'api', 'Dockerfile'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, '.dockerignore'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, '.github', 'workflows', 'ci.yml'))).toBe(true);
+  });
+
+  it('masks phones, redacts secrets, and handles circular metadata in createLogger', () => {
+    const entries: Array<{ level: string; line: string }> = [];
+    const maskedLogger = createLogger({
+      sink: (level, line) => {
+        entries.push({ level, line });
+      },
+    });
+
+    const circular: Record<string, unknown> = {
+      nestedPhone: '+91 98765-43210',
+      passwordHash: 'scrypt$secret',
+    };
+    circular.self = circular;
+
+    maskedLogger.warn('Failed call from 9876543210 using Bearer top-secret-token-123', {
+      phone: '9876543210',
+      callerPhone: '+91 98111 22334',
+      password: 'PlaintextPassword!',
+      authorization: 'Bearer header-secret',
+      cookie: 'hr_staff_session=rawtoken',
+      databaseUrl: 'postgresql://user:supersecret@ep-db.neon.tech/neondb?sslmode=require',
+      upstreamError: new Error(
+        'Resend key re_secret_123456 failed for 9822233344 at postgresql://db:pw@host/db',
+      ),
+      circular,
+    });
+
+    expect(entries).toHaveLength(1);
+    const serialized = entries[0]?.line ?? '';
+    const parsed = JSON.parse(serialized) as Record<string, unknown>;
+    expect(parsed.msg).toBe('Failed call from ******3210 using Bearer [REDACTED]');
+    expect(parsed.phone).toBe('******3210');
+    expect(parsed.callerPhone).toBe('******2334');
+    expect(parsed.password).toBe('[REDACTED]');
+    expect(parsed.authorization).toBe('[REDACTED]');
+    expect(parsed.cookie).toBe('[REDACTED]');
+    expect(parsed.databaseUrl).toBe('[REDACTED]');
+    expect(parsed.upstreamError).toEqual({
+      name: 'Error',
+      message: 'Resend key [REDACTED] failed for ******3344 at postgresql://[REDACTED]',
+    });
+    expect(parsed.circular).toEqual({
+      nestedPhone: '******3210',
+      passwordHash: '[REDACTED]',
+      self: '[CIRCULAR]',
+    });
+
+    expect(serialized).not.toContain('9876543210');
+    expect(serialized).not.toContain('98111');
+    expect(serialized).not.toContain('98222');
+    expect(serialized).not.toContain('PlaintextPassword!');
+    expect(serialized).not.toContain('top-secret-token-123');
+    expect(serialized).not.toContain('re_secret_123456');
+    expect(serialized).not.toContain('supersecret');
+    expect(serialized).not.toContain('rawtoken');
+  });
+
+  it('enforces security headers, no-store cache headers, CSRF checks, bounded rate limits, and masked HTTP logs', async () => {
+    const httpLogs: string[] = [];
+    const lazyOfflinePrisma = new PrismaClient({
+      datasources: {
+        db: {
+          url: 'postgresql://user:pass@ep-unused-offline.ap-southeast-1.aws.neon.tech/neondb?sslmode=require',
+        },
+      },
+    });
+    const prodLikeApp = createApp({
+      prisma: lazyOfflinePrisma,
+      logger: createLogger({
+        sink: (_level, line) => {
+          httpLogs.push(line);
+        },
+      }),
+      nodeEnv: 'production',
+      preAuthRateLimitMax: 2,
+      webhookRateLimitMax: 2,
+      maintenanceRateLimitMax: 2,
+      maintenanceSecret: 'step9-maint-secret-123456',
+      bolnaWebhookSecret: 'step9-hook-secret-123456',
+    });
+
+    const healthRes = await request(prodLikeApp).get('/health');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers['x-powered-by']).toBeUndefined();
+    expect(healthRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(healthRes.headers['x-frame-options']).toBe('DENY');
+    expect(healthRes.headers['referrer-policy']).toBe('no-referrer');
+    expect(healthRes.headers['permissions-policy']).toBe(
+      'camera=(), microphone=(), geolocation=()',
+    );
+    expect(healthRes.headers['cross-origin-resource-policy']).toBe('same-site');
+    expect(healthRes.headers['strict-transport-security']).toBe(
+      'max-age=31536000; includeSubDomains',
+    );
+    // Healthy GET /health polls should stay quiet in access logs.
+    expect(httpLogs).toHaveLength(0);
+
+    // Cross-site CSRF checks on mutating dashboard routes and Cache-Control: no-store.
+    const csrfCrossSite = await request(prodLikeApp)
+      .post('/dashboard/auth/login')
+      .set('Sec-Fetch-Site', 'cross-site')
+      .send({ email: 'staff@hotel.test', password: 'pw' });
+    expect(csrfCrossSite.status).toBe(403);
+    expect(csrfCrossSite.headers['cache-control']).toBe('no-store');
+
+    const csrfCrossOriginFallback = await request(prodLikeApp)
+      .post('/dashboard/auth/logout')
+      .set('Host', 'hotel-dashboard.vercel.app')
+      .set('Origin', 'https://attacker.example');
+    expect(csrfCrossOriginFallback.status).toBe(403);
+
+    // Webhook IP rate limiters trigger 429 + Retry-After before hitting DB.
+    await request(prodLikeApp)
+      .post('/webhooks/bolna')
+      .set('x-webhook-secret', 'wrong')
+      .send({ id: 'call-1', agent_id: 'a-1' });
+    await request(prodLikeApp)
+      .post('/webhooks/bolna')
+      .set('x-webhook-secret', 'wrong')
+      .send({ id: 'call-2', agent_id: 'a-1' });
+    const webhookLimited = await request(prodLikeApp)
+      .post('/webhooks/bolna')
+      .set('x-webhook-secret', 'wrong')
+      .send({ id: 'call-3', agent_id: 'a-1' });
+    expect(webhookLimited.status).toBe(429);
+    expect(Number(webhookLimited.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+    // Maintenance IP rate limiters trigger 429 + Retry-After.
+    await request(prodLikeApp).post('/internal/maintenance').set('x-maintenance-secret', 'wrong');
+    await request(prodLikeApp).post('/internal/maintenance').set('x-maintenance-secret', 'wrong');
+    const maintLimited = await request(prodLikeApp)
+      .post('/internal/maintenance')
+      .set('x-maintenance-secret', 'wrong');
+    expect(maintLimited.status).toBe(429);
+    expect(Number(maintLimited.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+    // Pre-auth IP limiter triggers 429 + Retry-After on unauthenticated API floods.
+    await request(prodLikeApp).post('/quote').send({ room: 'deluxe' });
+    await request(prodLikeApp).post('/quote').send({ room: 'deluxe' });
+    const preAuthLimited = await request(prodLikeApp).post('/quote').send({ room: 'deluxe' });
+    expect(preAuthLimited.status).toBe(429);
+    expect(Number(preAuthLimited.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+    expect(httpLogs.length).toBeGreaterThan(0);
+    expect(httpLogs.join('\n')).not.toContain('step9-maint-secret-123456');
+    expect(httpLogs.join('\n')).not.toContain('step9-hook-secret-123456');
+
+    // Rate limit bucket map stays bounded under high-cardinality IP keys.
+    const nextMock = () => undefined;
+    const boundedLimiter = createRateLimitMiddleware({
+      windowMs: 60_000,
+      maxRequests: 1,
+      statusCode: 429,
+      keyFn: (req) => String(req.headers['x-test-client'] ?? 'default'),
+    });
+    for (let i = 0; i < 5010; i += 1) {
+      const fakeReq = { headers: { 'x-test-client': `client-${String(i)}` }, ip: '1.2.3.4' };
+      const fakeRes = {
+        setHeader: () => undefined,
+        status: () => ({ json: () => undefined }),
+      };
+      boundedLimiter(
+        fakeReq as unknown as Parameters<typeof boundedLimiter>[0],
+        fakeRes as unknown as Parameters<typeof boundedLimiter>[1],
+        nextMock,
+      );
+    }
+
+    let recentBlocked = false;
+    boundedLimiter(
+      { headers: { 'x-test-client': 'client-5009' }, ip: '1.2.3.4' } as unknown as Parameters<
+        typeof boundedLimiter
+      >[0],
+      {
+        setHeader: () => undefined,
+        status: (code: number) => ({
+          json: () => {
+            if (code === 429) recentBlocked = true;
+          },
+        }),
+      } as unknown as Parameters<typeof boundedLimiter>[1],
+      nextMock,
+    );
+    expect(recentBlocked).toBe(true);
+
+    let oldestEvictedAndAllowed = false;
+    boundedLimiter(
+      { headers: { 'x-test-client': 'client-0' }, ip: '1.2.3.4' } as unknown as Parameters<
+        typeof boundedLimiter
+      >[0],
+      {
+        setHeader: () => undefined,
+        status: () => ({ json: () => undefined }),
+      } as unknown as Parameters<typeof boundedLimiter>[1],
+      () => {
+        oldestEvictedAndAllowed = true;
+      },
+    );
+    expect(oldestEvictedAndAllowed).toBe(true);
   });
 });
 
@@ -3415,6 +3622,45 @@ describe('Step 4-6 HTTP API on Neon test branch', () => {
           (c) => c.bolna_call_id === callIdA,
         ),
       ).toBe(false);
+    });
+
+    it('enforces per-hotel voice tool burst rate limits across hotel-authenticated routes', async () => {
+      const { prisma: db } = requireApp();
+      const burstApp = createApp({
+        prisma: db,
+        logger: createLogger(true),
+        toolRateLimitMax: 2,
+      });
+
+      const first = await request(burstApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'check in time' });
+      expect(first.status).toBe(200);
+      expect(first.body).not.toHaveProperty('rate_limited');
+
+      const second = await request(burstApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'wifi password' });
+      expect(second.status).toBe(200);
+      expect(second.body).not.toHaveProperty('rate_limited');
+
+      const third = await request(burstApp)
+        .post('/faq')
+        .set('x-api-key', hotelAKey)
+        .send({ question: 'parking' });
+      expect(third.status).toBe(200);
+      expect(third.body).toMatchObject({ rate_limited: true });
+      expect(Number(third.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+      // Hotel B maintains an independent bucket and is not throttled by Hotel A's burst.
+      const hotelBFirst = await request(burstApp)
+        .post('/faq')
+        .set('x-api-key', hotelBKey)
+        .send({ question: 'check in time' });
+      expect(hotelBFirst.status).toBe(200);
+      expect(hotelBFirst.body).not.toHaveProperty('rate_limited');
     });
   });
 });

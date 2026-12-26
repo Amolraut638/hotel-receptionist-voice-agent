@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 const optionalNonNegativeDuration = z.preprocess(
   (val) => (val === null || val === undefined || val === '' ? null : val),
-  z.coerce.number().finite().min(0).max(86_400).nullable(),
+  z.coerce.number().min(0).max(86_400).nullable(),
 );
 
 // Only parse fields we actually store; Zod object() strips headers, tool keys, numbers, and recording URLs.

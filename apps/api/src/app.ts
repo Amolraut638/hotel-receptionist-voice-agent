@@ -1,8 +1,9 @@
 import type { PrismaClient } from '@prisma/client';
-import express, { type Express } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { createResendEmailSender, type EmailSender } from './integrations/email/resend';
 import { createLogger, type Logger } from './lib/logger';
-import { createHotelAuthMiddleware } from './middleware/auth';
+import { maskPhonesInText } from './lib/phone';
+import { type AuthenticatedRequest, createHotelAuthMiddleware } from './middleware/auth';
 import {
   asyncRoute,
   createErrorHandler,
@@ -36,6 +37,10 @@ export interface CreateAppOptions {
   now?: () => Date;
   verificationRateLimitMax?: number;
   loginRateLimitMax?: number;
+  preAuthRateLimitMax?: number;
+  toolRateLimitMax?: number;
+  webhookRateLimitMax?: number;
+  maintenanceRateLimitMax?: number;
   emailSender?: EmailSender;
   alertsService?: AlertsService;
   resendApiKey?: string;
@@ -71,6 +76,49 @@ export function createApp(options: CreateAppOptions): Express {
   app.set('trust proxy', 1);
 
   const resolvedNodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const getNowMs = (): number => (options.now ? options.now().getTime() : Date.now());
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    if (resolvedNodeEnv === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      if (req.method === 'GET' && req.path === '/health' && res.statusCode < 400) {
+        return;
+      }
+
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+      const authReq = req as AuthenticatedRequest;
+      const meta: Record<string, unknown> = {
+        method: req.method,
+        path: maskPhonesInText(req.path),
+        status: res.statusCode,
+        durationMs: Math.round(durationMs * 100) / 100,
+      };
+      if (authReq.hotel?.id) {
+        meta.hotelId = authReq.hotel.id;
+      }
+
+      if (res.statusCode >= 500) {
+        logger.error('HTTP request completed', meta);
+      } else if (res.statusCode >= 400) {
+        logger.warn('HTTP request completed', meta);
+      } else {
+        logger.info('HTTP request completed', meta);
+      }
+    });
+    next();
+  });
 
   const emailSender =
     options.emailSender ??
@@ -115,9 +163,27 @@ export function createApp(options: CreateAppOptions): Express {
   );
 
   // Protected by MAINTENANCE_SECRET header rather than hotel x-api-key.
-  app.use(createMaintenanceRouter(maintenanceService, options.maintenanceSecret));
+  const maintenanceRateLimiter = createRateLimitMiddleware({
+    windowMs: 60 * 1000,
+    maxRequests: options.maintenanceRateLimitMax ?? 30,
+    statusCode: 429,
+    now: getNowMs,
+    keyFn: (req) => `maintenance:${req.ip || 'unknown'}`,
+    body: { error: 'Too many maintenance requests; please try again shortly.' },
+  });
+  app.use(
+    createMaintenanceRouter(maintenanceService, options.maintenanceSecret, maintenanceRateLimiter),
+  );
 
   // Protected by BOLNA_WEBHOOK_SECRET (+ optional BOLNA_WEBHOOK_ALLOWED_IPS) rather than x-api-key.
+  const webhookRateLimiter = createRateLimitMiddleware({
+    windowMs: 60 * 1000,
+    maxRequests: options.webhookRateLimitMax ?? 120,
+    statusCode: 429,
+    now: getNowMs,
+    keyFn: (req) => `webhook:${req.ip || 'unknown'}`,
+    body: { error: 'Too many webhook requests; please try again shortly.' },
+  });
   const bolnaWebhookService = createBolnaWebhookService(options.prisma, {
     logger,
     ...(options.now ? { now: options.now } : {}),
@@ -126,6 +192,7 @@ export function createApp(options: CreateAppOptions): Express {
     createBolnaWebhookRouter({
       webhookService: bolnaWebhookService,
       logger,
+      rateLimiter: webhookRateLimiter,
       ...(options.bolnaWebhookSecret ? { webhookSecret: options.bolnaWebhookSecret } : {}),
       ...(options.bolnaWebhookAllowedIps ? { allowedIps: options.bolnaWebhookAllowedIps } : {}),
     }),
@@ -137,7 +204,7 @@ export function createApp(options: CreateAppOptions): Express {
     windowMs: 15 * 60 * 1000,
     maxRequests: options.loginRateLimitMax ?? 15,
     statusCode: 429,
-    now: () => (options.now ? options.now().getTime() : Date.now()),
+    now: getNowMs,
     keyFn: (req) => `login:${req.ip || 'unknown'}`,
     body: {
       error: 'Too many login attempts. Please wait and try again.',
@@ -153,7 +220,34 @@ export function createApp(options: CreateAppOptions): Express {
     }),
   );
 
+  const preAuthApiRateLimiter = createRateLimitMiddleware({
+    windowMs: 60 * 1000,
+    maxRequests: options.preAuthRateLimitMax ?? 300,
+    statusCode: 429,
+    now: getNowMs,
+    keyFn: (req) => `api-preauth:${req.ip || 'unknown'}`,
+    body: { error: 'Too many requests; please try again shortly.' },
+  });
+  app.use(preAuthApiRateLimiter);
+
   app.use(createHotelAuthMiddleware(options.prisma));
+
+  const toolRateLimiter = createRateLimitMiddleware({
+    windowMs: 60 * 1000,
+    maxRequests: options.toolRateLimitMax ?? 240,
+    statusCode: 200,
+    now: getNowMs,
+    keyFn: (req) => {
+      const authReq = req as AuthenticatedRequest;
+      return `tool:${authReq.hotel?.id ?? 'anon'}:${req.ip || 'unknown'}`;
+    },
+    body: {
+      rate_limited: true,
+      error: 'Too many requests; please try again shortly.',
+      say: 'Too many requests right now. Please wait a moment or ask for our team.',
+    },
+  });
+  app.use(toolRateLimiter);
 
   const parseJsonObject = [express.json({ limit: '10kb' }), requireObjectBody];
   app.post(JSON_TOOL_ROUTES, ...parseJsonObject);
@@ -161,7 +255,7 @@ export function createApp(options: CreateAppOptions): Express {
   const verificationRateLimiter = createRateLimitMiddleware({
     windowMs: 15 * 60 * 1000,
     maxRequests: options.verificationRateLimitMax ?? 25,
-    now: () => (options.now ? options.now().getTime() : Date.now()),
+    now: getNowMs,
     body: {
       verified: false,
       rate_limited: true,

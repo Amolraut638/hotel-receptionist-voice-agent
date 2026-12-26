@@ -10,6 +10,8 @@ export interface RateLimitOptions {
   now?: () => number;
 }
 
+const MAX_BUCKETS = 5000;
+
 export function createRateLimitMiddleware(options: RateLimitOptions) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
   const getNow = options.now ?? (() => Date.now());
@@ -23,9 +25,14 @@ export function createRateLimitMiddleware(options: RateLimitOptions) {
 
     const existing = buckets.get(key);
     if (!existing || existing.resetAt <= now) {
-      if (buckets.size > 5000) {
+      if (buckets.size >= MAX_BUCKETS) {
         for (const [entryKey, bucket] of buckets) {
           if (bucket.resetAt <= now) buckets.delete(entryKey);
+        }
+        while (buckets.size >= MAX_BUCKETS) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          buckets.delete(oldestKey);
         }
       }
       buckets.set(key, { count: 1, resetAt: now + options.windowMs });
@@ -34,6 +41,8 @@ export function createRateLimitMiddleware(options: RateLimitOptions) {
     }
 
     if (existing.count >= options.maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
       res.status(options.statusCode ?? 200).json(
         options.body ?? {
           rate_limited: true,
